@@ -1505,7 +1505,6 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                         false, false,
                         "InputModel::SetInputMode",
                         "WindowBoardView::SetBoardType(InputMode)",
-                        "WindowBoardView::SetBoardType(InputBoardType)",
                         "ButtonSwitchChineseEnglish::OnButtonUp",
                         "ButtonSwitchBoard::OnButtonUp",
                         "InputModel::SetKeepCompositionOnEnglishSwitch"

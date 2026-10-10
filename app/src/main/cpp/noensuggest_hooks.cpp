@@ -129,7 +129,6 @@ using FnInputBoxIsPassword = int (*)(void *);
 using FnGetBoardType = int (*)(void *);
 using FnSetInputMode3 = void (*)(void *, int, int, int);
 using FnSetBoardTypeMode = void (*)(void *, int, int);
-using FnSetBoardTypeBoard = void (*)(void *, int, int);
 using FnSetKeepComposition = void (*)(void *, int);
 using FnCandUpdateDisplay = void (*)(void *, int, int, int);
 using FnCandUpdateCandidate = void (*)(void *, int, int);
@@ -229,7 +228,6 @@ void *sym_DoCommit = nullptr;
 void *sym_CommitClipboardCand = nullptr;
 void *sym_InputModel_SetInputMode = nullptr;
 void *sym_WindowBoard_SetBoardTypeMode = nullptr;
-void *sym_WindowBoard_SetBoardTypeBoard = nullptr;
 void *sym_SwitchCnEn_OnButtonUp = nullptr;
 void *sym_SwitchBoard_OnButtonUp = nullptr;
 void *sym_SetKeepComposition = nullptr;
@@ -285,7 +283,6 @@ FnDoCommit orig_DoCommit = nullptr;
 FnCommitClipboardCand orig_CommitClipboardCand = nullptr;
 FnSetInputMode3 orig_InputModel_SetInputMode = nullptr;
 FnSetBoardTypeMode orig_WindowBoard_SetBoardTypeMode = nullptr;
-FnSetBoardTypeBoard orig_WindowBoard_SetBoardTypeBoard = nullptr;
 FnOnButtonUp orig_SwitchBoard_OnButtonUp = nullptr;
 FnSetKeepComposition orig_SetKeepComposition = nullptr;
 FnSetKeepComposition InputModel_SetKeepComposition = nullptr;
@@ -835,8 +832,6 @@ bool resolve_symbols() {
             dynsym_find(&idx, "_ZN8keyboard10InputModel12SetInputModeENS_9InputModeEbb", false);
     sym_WindowBoard_SetBoardTypeMode = dynsym_find(
             &idx, "_ZN2ui15WindowBoardView12SetBoardTypeEN8keyboard9InputModeEb", false);
-    sym_WindowBoard_SetBoardTypeBoard = dynsym_find(
-            &idx, "_ZN2ui15WindowBoardView12SetBoardTypeENS_14InputBoardTypeEb", false);
     sym_SwitchCnEn_OnButtonUp =
             dynsym_find(&idx, "_ZN2ui26ButtonSwitchChineseEnglish10OnButtonUpENS_8tagPOINTE", false);
     sym_SwitchBoard_OnButtonUp =
@@ -2196,27 +2191,6 @@ void fake_WindowBoard_SetBoardTypeMode(void *self, int mode, int flag) {
     }
 }
 
-void fake_WindowBoard_SetBoardTypeBoard(void *self, int board, int flag) {
-    int before = current_board_type();
-    if (before == 2 && board != 2) {
-        clear_english_engine_state("SetBoardTypeBoard-leave-eng-before");
-        discard_preedit_once("SetBoardTypeBoard-leave-eng-before");
-    }
-    if (orig_WindowBoard_SetBoardTypeBoard) {
-        orig_WindowBoard_SetBoardTypeBoard(self, board, flag);
-    }
-    int after = current_board_type();
-    char buf[192];
-    snprintf(buf, sizeof(buf),
-             "DIAG SetBoardType(InputBoardType) arg=%d flag=%d before=%d after=%d mode=%d", board,
-             flag, before, after, current_input_mode());
-    log_both(buf);
-    diag_note_mode_change("WindowBoard::SetBoardType(Board)", after, after == 2);
-    if (before != 2 && after == 2) {
-        discard_preedit_once("enter-eng-SetBoardType(Board)");
-    }
-}
-
 void force_no_keep_composition(const char *reason) {
     if (InputModel_SetKeepComposition == nullptr || InputModel_GetInstance == nullptr) {
         return;
@@ -2538,9 +2512,6 @@ extern "C" int noensuggest_install_hooks(void) {
     do_hook("WindowBoardView::SetBoardType(InputMode)", sym_WindowBoard_SetBoardTypeMode,
             reinterpret_cast<void *>(fake_WindowBoard_SetBoardTypeMode),
             reinterpret_cast<void **>(&orig_WindowBoard_SetBoardTypeMode), false);
-    do_hook("WindowBoardView::SetBoardType(InputBoardType)", sym_WindowBoard_SetBoardTypeBoard,
-            reinterpret_cast<void *>(fake_WindowBoard_SetBoardTypeBoard),
-            reinterpret_cast<void **>(&orig_WindowBoard_SetBoardTypeBoard), false);
     do_hook("ButtonSwitchChineseEnglish::OnButtonUp", sym_SwitchCnEn_OnButtonUp,
             reinterpret_cast<void *>(fake_SwitchCnEn_OnButtonUp),
             reinterpret_cast<void **>(&orig_SwitchCnEn_OnButtonUp), false);
