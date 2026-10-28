@@ -725,8 +725,9 @@ bool resolve_symbols() {
             dynsym_find(&idx, "_ZN2ui15ButtonBackspace11ShowUpClearEv", false);
     sym_Backspace_OnButtonUp =
             dynsym_find(&idx, "_ZN2ui15ButtonBackspace10OnButtonUpENS_8tagPOINTE", false);
+    // 1.5.3：OnButtonUp 只剩一条 b OnButtonUpHandler（4 字节），inline hook 放不进去。
     sym_Space_OnButtonUp =
-            dynsym_find(&idx, "_ZN2ui11ButtonSpace10OnButtonUpENS_8tagPOINTE", true);
+            dynsym_find(&idx, "_ZN2ui11ButtonSpace17OnButtonUpHandlerENS_8tagPOINTE", true);
     sym_Cand_UpdateDisplay = dynsym_find(
             &idx, "_ZN6center22CandidateToolbarCenter22UpdateCandidateDisplayEbbb", false);
     sym_Cand_UpdateCandidate = dynsym_find(
@@ -757,19 +758,11 @@ bool resolve_symbols() {
             "_ZN8keyboard20KeyboardCallbackImpl13UpdatePreeditERKNSt6__ndk112basic_stringIcNS1_"
             "11char_traitsIcEENS1_9allocatorIcEEEE",
             false);
-    // 1.4.6：末尾多一个 bool；旧签名作回退。
     sym_AssociateOuter = dynsym_find(
             &idx,
             "_ZN8keyboard10InputModel9AssociateEbRKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_"
             "9allocatorIcEEEEb",
-            false);
-    if (sym_AssociateOuter == nullptr) {
-        sym_AssociateOuter = dynsym_find(
-                &idx,
-                "_ZN8keyboard10InputModel9AssociateEbRKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_"
-                "9allocatorIcEEEE",
-                false);
-    }
+            true);
     sym_ImplAssociate1 = dynsym_find(
             &idx,
             "_ZN8keyboard10InputModel4Impl9AssociateERKNSt6__ndk112basic_stringIcNS2_11char_traitsIcEENS2_"
@@ -836,6 +829,8 @@ bool resolve_symbols() {
             dynsym_find(&idx, "_ZN2ui26ButtonSwitchChineseEnglish10OnButtonUpENS_8tagPOINTE", false);
     sym_SwitchBoard_OnButtonUp =
             dynsym_find(&idx, "_ZN2ui17ButtonSwitchBoard10OnButtonUpENS_8tagPOINTE", false);
+    // 1.5.3 函数体只有 12 字节（ldr/strb/ret），ShadowHook 无法 inline。
+    // 切换路径仍直接调用它把 KeepComposition 写成 0。
     sym_SetKeepComposition = dynsym_find(
             &idx, "_ZN8keyboard10InputModel33SetKeepCompositionOnEnglishSwitchEb", false);
     InputModel_SetKeepComposition =
@@ -2210,20 +2205,6 @@ void force_no_keep_composition(const char *reason) {
     log_both(buf);
 }
 
-void fake_SetKeepComposition(void *self, int keep) {
-    // 英文切换时禁止保留中文 composing（官方 GetKeepCompositionOnEnglishSwitch）。
-    if (keep && is_english_ui()) {
-        static std::atomic<int> n{0};
-        char buf[96];
-        snprintf(buf, sizeof(buf), "block KeepComposition=1 #%d", ++n);
-        log_both(buf);
-        keep = 0;
-    }
-    if (orig_SetKeepComposition) {
-        orig_SetKeepComposition(self, keep);
-    }
-}
-
 void fake_SwitchBoard_OnButtonUp(void *self, uint64_t point) {
     char buf[160];
     snprintf(buf, sizeof(buf), "DIAG SwitchBoard OnButtonUp BEFORE board=%d mode=%d",
@@ -2331,6 +2312,8 @@ extern "C" int noensuggest_install_hooks(void) {
     }
 
     if (!resolve_symbols()) {
+        file_log("noensuggest_install_hooks FAIL resolve_symbols");
+        ALOGI("noensuggest_install_hooks FAIL resolve_symbols");
         g_installing.store(false);
         return -2;
     }
@@ -2430,7 +2413,7 @@ extern "C" int noensuggest_install_hooks(void) {
     do_hook("ButtonBackspace::OnButtonUp", sym_Backspace_OnButtonUp,
             reinterpret_cast<void *>(fake_Backspace_OnButtonUp),
             reinterpret_cast<void **>(&orig_Backspace_OnButtonUp), false);
-    do_hook("ButtonSpace::OnButtonUp", sym_Space_OnButtonUp,
+    do_hook("ButtonSpace::OnButtonUpHandler", sym_Space_OnButtonUp,
             reinterpret_cast<void *>(fake_Space_OnButtonUp),
             reinterpret_cast<void **>(&orig_Space_OnButtonUp), true);
     do_hook("CandidateToolbarCenter::UpdateCandidateDisplay", sym_Cand_UpdateDisplay,
@@ -2518,9 +2501,8 @@ extern "C" int noensuggest_install_hooks(void) {
     do_hook("ButtonSwitchBoard::OnButtonUp", sym_SwitchBoard_OnButtonUp,
             reinterpret_cast<void *>(fake_SwitchBoard_OnButtonUp),
             reinterpret_cast<void **>(&orig_SwitchBoard_OnButtonUp), false);
-    do_hook("InputModel::SetKeepCompositionOnEnglishSwitch", sym_SetKeepComposition,
-            reinterpret_cast<void *>(fake_SetKeepComposition),
-            reinterpret_cast<void **>(&orig_SetKeepComposition), false);
+    // 函数短于 inline hook 所需的 16 字节，不安装代理；force_no_keep_composition 直接调用。
+    log_both("skip inline hook InputModel::SetKeepCompositionOnEnglishSwitch (12-byte setter)");
 
     {
         char buf[160];
@@ -2538,12 +2520,21 @@ extern "C" int noensuggest_install_hooks(void) {
                      "noensuggest_install_hooks SUCCESS ok=%d total=%d fail=%d skip=%d behavior=0x%zx",
                      g_hook_ok_count, g_hook_total_count, g_hook_fail_count, g_hook_skip_count,
                      g_behavior_off);
+            file_log(sbuf);
             log_both(sbuf);
+            ALOGI("%s", sbuf);
         }
         g_installing.store(false);
         return 0;
     }
 
+    {
+        char fbuf[480];
+        snprintf(fbuf, sizeof(fbuf), "noensuggest_install_hooks FAIL fail=%d names=%s",
+                 g_hook_fail_count, g_hook_fail_names);
+        file_log(fbuf);
+        ALOGI("%s", fbuf);
+    }
     log_both("noensuggest_install_hooks FAIL");
     g_installing.store(false);
     return -3;

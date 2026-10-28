@@ -354,10 +354,11 @@ final class NativeBridge {
         File sh = extractSo(apk, dir, "libshadowhook.so", false);
         File ns = extractSo(apk, dir, "libnoensuggest.so", true);
 
-        // 用 NativeBridge 所在 ClassLoader 加载，保证 JNI 能绑到 nativeInstall
-        System.load(cxx.getAbsolutePath());
-        System.load(sh.getAbsolutePath());
-        System.load(ns.getAbsolutePath());
+        // 用 NativeBridge 所在 ClassLoader 加载，保证 JNI 能绑到 nativeInstall。
+        // 豆包 1.5.3 targetSdk 37：System.load 拒绝可写文件，加载前必须去掉写权限。
+        System.load(readOnlyPath(cxx));
+        System.load(readOnlyPath(sh));
+        System.load(readOnlyPath(ns));
         module.i("System.load ok (module CL): "
                 + cxx.getName() + ", " + sh.getName() + ", " + ns.getName());
         return true;
@@ -388,6 +389,9 @@ final class NativeBridge {
                 return out;
             }
             if (out.exists()) {
+                // 只读文件仍可被目录属主删除；先恢复写位，避免个别机型 unlink 失败。
+                //noinspection ResultOfMethodCallIgnored
+                out.setWritable(true, false);
                 //noinspection ResultOfMethodCallIgnored
                 out.delete();
             }
@@ -399,14 +403,26 @@ final class NativeBridge {
                     fos.write(buf, 0, n);
                 }
             }
-            //noinspection ResultOfMethodCallIgnored
-            out.setReadable(true, false);
-            //noinspection ResultOfMethodCallIgnored
-            out.setExecutable(true, false);
+            markReadOnly(out);
             FileLogger.iRaw("extracted " + used + " -> " + out.getAbsolutePath()
                     + " size=" + out.length());
             return out;
         }
+    }
+
+    /** targetSdk 35+ 的 System.load 会拒绝 canWrite()==true 的 so。 */
+    private static String readOnlyPath(File so) {
+        markReadOnly(so);
+        return so.getAbsolutePath();
+    }
+
+    private static void markReadOnly(File so) {
+        //noinspection ResultOfMethodCallIgnored
+        so.setReadable(true, false);
+        //noinspection ResultOfMethodCallIgnored
+        so.setExecutable(true, false);
+        //noinspection ResultOfMethodCallIgnored
+        so.setWritable(false, false);
     }
 
     private static String findModuleApkPath() {

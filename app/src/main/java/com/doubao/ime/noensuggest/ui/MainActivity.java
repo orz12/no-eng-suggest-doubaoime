@@ -1488,7 +1488,7 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                         "12. 空格与退格",
                         "在空格或退格生效前，先清理引擎里隐藏的英文词态和预编辑，再执行原来的按键或上滑清除逻辑，避免需要多按一次。",
                         false, false,
-                        "ButtonSpace::OnButtonUp", "ButtonBackspace::OnButtonDown",
+                        "ButtonSpace::OnButtonUpHandler", "ButtonBackspace::OnButtonDown",
                         "ButtonBackspace::ShowUpClear", "ButtonBackspace::OnButtonUp",
                         "Jni_DoUpClearAction", "InputBoxScreenModel::UpClear",
                         "InputBoxTranslateModel::UpClear"
@@ -1506,8 +1506,7 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                         "InputModel::SetInputMode",
                         "WindowBoardView::SetBoardType(InputMode)",
                         "ButtonSwitchChineseEnglish::OnButtonUp",
-                        "ButtonSwitchBoard::OnButtonUp",
-                        "InputModel::SetKeepCompositionOnEnglishSwitch"
+                        "ButtonSwitchBoard::OnButtonUp"
                 ),
                 new HookSection(
                         "15. 输入视图生命周期",

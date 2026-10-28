@@ -186,6 +186,11 @@ final class TargetControlBridge {
                 boolean enabled = intent.getBooleanExtra(
                         ModuleStatusProtocol.EXTRA_LOG_ENABLED, false);
                 NativeBridge.setLoggingEnabledQuiet(enabled);
+                // 进程启动时首次安装往往早于日志开关。日志打开后若还没挂上任何 hook，再试一次。
+                if (enabled && !NativeBridge.isReadyQuiet()
+                        && NativeBridge.getHookTotalCountQuiet() == 0) {
+                    ProbeHooks.tryInstallNative(null);
+                }
                 FileLogger.iRaw(enabled ? "logging enabled by module UI" : "logging disabled");
                 reportStatus();
                 return;
