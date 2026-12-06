@@ -10,8 +10,10 @@ LSPosed 模块。
 - 文件日志：`/sdcard/Download/DoubaoNoEnSuggest.log`
 - 日志默认关闭，可在模块应用的“日志”页启用
 
-更完整的编译命令与踩坑记录见 [BUILD.md](./BUILD.md)。英文隐藏预编辑的逆向链路、
-日志证据、已排除假设和回归约束见 [REVERSE_ENGINEERING.md](./REVERSE_ENGINEERING.md)。
+更完整的编译命令与踩坑记录见 [BUILD.md](./BUILD.md)。适配新版输入法前，先读
+[REVERSE_ENGINEERING.md](./REVERSE_ENGINEERING.md) 的「下次改版本先看什么」：
+先确认引擎里还有没有待提交的英文词，再看抬键跳转表和钩子参数的寄存器，不要先改
+提交字符串。同文还有 1.4.1 的预编辑排查、已排除假设和回归约束。
 
 ## 快速构建与安装
 

@@ -252,6 +252,6 @@ doubaoime-lsposed/
 - Release 安装前执行 `apksigner verify --verbose --print-certs`
 - 包名：`com.doubao.ime.noensuggest`
 
-Native 输入链、ShadowHook 模式约束和英文隐藏预编辑问题的完整排查记录见
-[REVERSE_ENGINEERING.md](./REVERSE_ENGINEERING.md)。该文档中的回归约束属于发布基线，
-修改 Hook 模式或代理调用方式时必须同步检查。
+适配新版输入法时，先读 [REVERSE_ENGINEERING.md](./REVERSE_ENGINEERING.md) 的
+「下次改版本先看什么」，再看其中的回归约束。该文档也保留 1.4.1 的输入链、
+ShadowHook 模式和英文隐藏预编辑排查。修改 Hook 模式或代理调用方式时必须同步检查。

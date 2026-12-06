@@ -1,8 +1,52 @@
 # 英文隐藏预编辑问题：逆向结论与排查记录
 
-本文固化豆包输入法 1.4.1 中“英文字符已经上屏，但退格仍优先删除不可见
-composition”的排查过程。后续修改 Native Hook 时必须保留这些结论，避免再次把
-UI 隐藏、回调拦截或事后救援误当成源头修复。
+本文记录英文直输为什么不能只拦界面。1.4.1 的 ShadowHook 与预编辑结论仍然有效。
+适配新版本时先读下一节，再读文末约束，不要先改提交字符串。
+
+## 下次改版本先看什么
+
+不变量只有一条：**引擎里没有一段待提交的英文词**。字母由模块在抬键时写进输入框，
+符号只由气泡上的那一个字符写入，两边各写一次。下划线靠英文下 `before != after`
+时不调用 `SetPreeditRange`。版本更新后先问这句话还成不成立，再改代码。
+
+按这个顺序看新版 `libkeyboard.so`，不要沿用「抬键只做界面收尾」：
+
+1. 日志里一次上滑或标点的 `block bulk commit head=` 是不是已经上过屏的整词。
+   是的话，引擎又拥有了这段字，后面所有出口补丁都会轮流变成卡住、重写或卡顿。
+2. `ButtonChar::OnButtonUp` 按 `keyboard_behavior` 的跳转表。1.5.8 上
+   behavior 1 进入 `InputModel::RunCharKey`，behavior 5/6 进入
+   `CommitBubbleSymbol` → `InputModel::CommitCharSymbol`。符号不在
+   `BoardController::CommitAppendSymbol`，所以旧的符号钩子日志不会出现。
+3. `ButtonEnglishChar::OnButtonUp` 只在密码框且 behavior 为 1 时自己
+   `CommitString`。普通文本框会落到 `ButtonChar::OnButtonUp`。
+4. `Impl::Input` 是否仍是输入许可的创建点。许可为空时直接返回，下一键不再进来。
+   这条原函数必须跑，不能为了「不让引擎记词」把它跳过。
+5. 整词从哪读出来。`BuildWithdrawText` / `WithdrawEnglish` 读的是屏幕上光标前的字，
+   不是 `InputModel::Clear` 清掉的 typing buffer。`Clear`、
+   `ResetEnglishDirectInput`（只写 Impl+0x38）、`FinishPreedit(0)` 都留得下这段字。
+6. 钩子签名按调用点寄存器核对。`RunCharKey` 最后一个参数是 `InputIdentity*`，在 x7。
+   原函数开头会 `ldr [x7, #8]`。写成 `int` 会把指针截成 32 位。英文普通键在钩子里
+   直接返回，崩溃不会出现在直输里，翻译和中文一按下就崩。
+
+每个字符确定唯一的写入方之后再改。字母是抬键的 `BoardController::CommitString`。
+符号是 `CommitCharSymbol` 里气泡字符串的一次 `CommitString`，然后用
+`complete_ndk_void_fn` 跑完原来的 `function<void()>`（behavior 回到 0，气泡收起）。
+不要在 `OnCommit` 或 `CommitStringAsync` 再写一次。
+
+下面三轮是同一条提交出口上的补丁，下次不要重复：
+
+- 整词 `CommitStringAsync` 直接返回。`function<void(bool)>` 没人完成，上滑停住。
+  不要从外部调用这种 bool 回调，`AssociateAsync` 上这样调用过，进程会被杀掉。
+- 把整段已上屏的词交回原函数。编辑器里的字会被再写一遍。
+- 把参数换成空串，再由模块把符号拆出来提交。原函数仍跑完整 `RunInput`，按键卡；
+  符号被引擎和模块各写一次。
+
+`function<void()>` 可以用 `complete_ndk_void_fn` 完成。`UpdateEnglishDirectInput`
+的回调还在执行时不能 `InputModel::Clear`，否则会在该函数返回点 SIGBUS
+（历史地址 `0x4101`）。`-fno-exceptions` 不能加回去，libkeyboard 的异常要能穿过钩子帧。
+
+0.9.55 的切点：英文普通抬键的 `RunCharKey` 直接返回 1；`CommitCharSymbol` 只提交
+气泡文本并完成 void 回调；`Impl::Input` 仍调用原函数。每个字母不再做 `FinishPreedit`。
 
 ## 最终根因
 
@@ -179,6 +223,16 @@ Native 救援 `te` 后，Java 把下一条 `s` 误判为已处理回调，随后
     `finishComposingText` 只会让下划线闪一下。`before == after` 是清除预编辑，必须放行。
     键盘上滑动移动光标走 `InputModel::PrepareCursorSlide`，不在这条拦截里。
     跳过整个 Prepare/Release 会连带光标移动，因此这条预编辑暂不改。
+12. 1.5.8 起不得跳过 `Impl::Input`。它负责创建输入许可；跳过之后下一键不再进来。
+    引擎因此会重新记住已直提的字母。清词要靠不进入 `RunCharKey` /
+    `CommitCharSymbol` 的整词提交，而不是再拦一次 `CommitStringAsync`。
+13. 英文普通抬键（behavior 为 1，且不是密码框）的 `RunCharKey` 返回 1，不再执行
+    组词。转发原函数时 `InputIdentity*` 必须按指针传递。翻译面板和中文仍走原函数。
+14. 上滑和长按只在 `CommitCharSymbol` 提交气泡字符串一次，并完成其 `function<void()>`。
+    不得再从 `OnCommit` 或 `CommitStringAsync` 抽符号提交，也不得用空串调用
+    `CommitStringAsync` 来收尾。
+15. 不得从外部调用 `function<void(bool)>`。`UpdateEnglishDirectInput` 的回调未结束时
+    不得 `InputModel::Clear`。
 
 ## 回归测试清单
 
@@ -189,7 +243,8 @@ Native 救援 `te` 后，Java 把下一条 `s` 误判为已处理回调，随后
 - 长按气泡选择中间字母，以及左右拖到两侧字母时，已上屏文字不出现下划线；
 - 键盘上拖动移动光标后，已上屏文字不出现下划线；
 - 键盘上滑动移动光标仍可能出现下划线（已知，未改）；
-- 字母之间插入标点和上滑符号；
+- 字母之间插入标点和上滑符号，括号和长按气泡各只上屏一次，且不把前面的英文再写一遍；
+- 翻译面板输入、切到中文后点按，不崩溃；
 - 输入后上滑退格一次清空；
 - 英文切中文、关闭输入视图和切换应用时不重复提交整词；
 - 中文拼音预编辑、候选和联想保持原样；
