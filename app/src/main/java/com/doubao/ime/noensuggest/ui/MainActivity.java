@@ -1415,11 +1415,13 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                 ),
                 new HookSection(
                         "3. 阻断进入英文组词缓冲",
-                        "阻止字母按键进入输入引擎的组词和预提交链路，避免生成隐藏的英文词态。",
+                        "阻止字母按键进入输入引擎的组词和预提交链路，避免生成隐藏的英文词态。"
+                                + "1.5.8 普通抬键会再进 RunCharKey，字母已经直接上屏，这条引擎链路不再执行。",
                         false, false,
                         "BoardController::CommitKeycode", "BoardController::PushCommitKeycode",
                         "InputModel::CommitKeycode", "InputModel::PushCommitKeycode",
-                        "InputModel::Impl::Input", "InputModel::OnUpdateEnglish26PreCommit"
+                        "InputModel::Impl::Input", "InputModel::RunCharKey",
+                        "InputModel::OnUpdateEnglish26PreCommit"
                 ),
                 new HookSection(
                         "4. 翻译面板刷新防护",
@@ -1446,14 +1448,17 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                 new HookSection(
                         "7. 整词、符号与剪贴板上屏",
                         "拦截与残留英文词态一致的整词冲刷，避免候选确认把隐藏词态一次性上屏。"
+                                + "上滑和长按气泡只提交气泡上的字符，不再把已上屏的词送进 CommitStringAsync。"
+                                + "1.5.8 的引擎整词提交是 CommitStringAsync，写到 Java 的出口是 CommitToJava。"
                                 + "工具栏剪贴板实测直接走 Java KeyboardJni.DoCommit，"
                                 + "因此 Java 侧在无残留词态时放行整段粘贴（不依赖文本是否含标点）。"
                                 + "若走 CandidateContainerCenter::CommitClipboardCand，则打开授权提交窗口。"
                                 + "符号仍按受控方式单次提交，并在提交后清理残留词态。",
                         true, false,
-                        "InputModel::Impl::CommitString", "BoardController::CommitString",
+                        "InputModel::CommitCharSymbol", "InputModel::Impl::CommitStringAsync",
+                        "BoardController::CommitString",
                         "BoardController::CommitAppendSymbol", "BoardController::CommitSymbol",
-                        "KeyboardCallbackImpl::DoCommit",
+                        "KeyboardCallbackImpl::CommitToJava",
                         "CandidateContainerCenter::CommitClipboardCand"
                 ),
                 new HookSection(
@@ -1476,13 +1481,14 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                 ),
                 new HookSection(
                         "10. 英文联想",
-                        "停止英文联想的请求、选择和通知，避免联想结果继续出现。",
+                        "停止英文联想的请求、选择和通知，避免联想结果继续出现。"
+                                + "1.5.8 的 Impl 入口是 AssociateAsync 与 AssociateSelectTextAsync。"
+                                + "NotifyUpdateAssociations 在这一版已删除，界面刷新由候选快照和 OnAssociate 覆盖。",
                         false, false,
-                        "InputModel::Associate", "InputModel::Impl::Associate#1",
-                        "InputModel::Impl::Associate#2", "InputModel::AssociateSelectText",
-                        "InputModel::Impl::AssociateSelectText", "InputModel::OnAssociate",
-                        "BoardController::Associate",
-                        "KeyboardCallbackImpl::NotifyUpdateAssociations"
+                        "InputModel::Associate", "InputModel::Impl::AssociateAsync#1",
+                        "InputModel::Impl::AssociateAsync#2", "InputModel::AssociateSelectText",
+                        "InputModel::Impl::AssociateSelectTextAsync", "InputModel::OnAssociate",
+                        "BoardController::Associate"
                 ),
                 new HookSection(
                         "11. 选区同步",

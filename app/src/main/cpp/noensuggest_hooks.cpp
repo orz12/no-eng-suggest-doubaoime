@@ -204,6 +204,16 @@ using FnImplAssociateAsync2 = void (*)(void *, int, int, const void *, int, cons
                                        void *, void *, const void *);
 using FnUpdateEnglishDirect = void (*)(void *, const void *, void *, const void *);
 using FnEnglishDirectOnCommit = void (*)(void *, const void *, const void *);
+/**
+ * 1.5.8 按下和抬起都会进入这条链路。最后一个参数是 InputIdentity*，在 x7。
+ * 按 int 转发会把指针截成 32 位，翻译和中文按下时在 [x7,#8] 崩溃。
+ */
+using FnRunCharKey = int (*)(void *, int, int, const void *, uint64_t, int, int, const void *);
+/**
+ * 上滑/长按气泡的提交入口。CharSymbol 按非平凡结构体间接传递，首成员是气泡文本。
+ * 回调是 function<void()>，只负责把 behavior 清回 0 并收起气泡。
+ */
+using FnCommitCharSymbol = void (*)(void *, const void *, const void *);
 /** 1.5.8：NotifyRefreshListener(int, MainEngineOperation*, function<void()>). */
 using FnNotifyInt = void (*)(void *, int, void *, const void *);
 /** 1.5.8：快照在原 7 个标志后追加 MainEngineOperation*、function、shared_ptr 和 bool。 */
@@ -247,6 +257,8 @@ void *sym_Impl_Input = nullptr;
 void *sym_Impl_CommitString = nullptr;
 void *sym_UpdateEnglishDirect = nullptr;
 void *sym_EnglishDirect_OnCommit = nullptr;
+void *sym_RunCharKey = nullptr;
+void *sym_CommitCharSymbol = nullptr;
 void *sym_OnUpdateEnglishPreCommit = nullptr;
 void *sym_PushCommit_OnButtonUp = nullptr;
 void *sym_BtnChar_LongPress = nullptr;
@@ -308,6 +320,8 @@ FnImplInput orig_Impl_Input = nullptr;
 FnImplCommitString orig_Impl_CommitString = nullptr;
 FnUpdateEnglishDirect orig_UpdateEnglishDirect = nullptr;
 FnEnglishDirectOnCommit orig_EnglishDirect_OnCommit = nullptr;
+FnRunCharKey orig_RunCharKey = nullptr;
+FnCommitCharSymbol orig_CommitCharSymbol = nullptr;
 FnVoidSelf orig_OnUpdateEnglishPreCommit = nullptr;
 FnOnButtonUp orig_PushCommit_OnButtonUp = nullptr;
 FnOnButtonUp orig_ButtonChar_LongPress = nullptr;
@@ -785,6 +799,15 @@ bool resolve_symbols() {
             &idx,
             "_ZN8keyboard18EnglishDirectInput8OnCommitERKNSt6__ndk112basic_stringIcNS1_"
             "11char_traitsIcEENS1_9allocatorIcEEEES9_",
+            false);
+    sym_RunCharKey = dynsym_find(
+            &idx,
+            "_ZN8keyboard10InputModel10RunCharKeyENS0_13CharKeyActionEiRKNSt6__ndk14pairIssEEmbbNS0_"
+            "13InputIdentityE",
+            false);
+    sym_CommitCharSymbol = dynsym_find(
+            &idx,
+            "_ZN8keyboard10InputModel16CommitCharSymbolENS0_10CharSymbolENSt6__ndk18functionIFvvEEE",
             false);
     sym_OnUpdateEnglishPreCommit = dynsym_find(
             &idx, "_ZN8keyboard10InputModel26OnUpdateEnglish26PreCommitEv", false);
@@ -1546,10 +1569,9 @@ void fake_OnButtonUp(void *self, uint64_t point) {
         return;
     }
     clear_english_candidate_state("EngChar-tail");
-    // 普通直提也会残留不可见词态，收尾清掉，避免空格/退格多按一次。
+    // 字母已经上屏。这里只清引擎 typing，不再对每个键做 FinishPreedit。
     if (eng) {
         clear_english_engine_state("EngChar-tail");
-        discard_preedit_once("EngChar-tail");
     }
 }
 
@@ -1798,6 +1820,31 @@ void fake_UpdateEnglishDirect(void *self, const void *text, void *op, const void
     finish_english_direct_pending("UpdateEnglishDirectInput");
 }
 
+struct RecentDirectText {
+    char bytes[24];
+    size_t len;
+    int64_t at;
+};
+
+static thread_local RecentDirectText g_recent_direct{};
+
+void note_recent_direct(const char *data, size_t len) {
+    if (data == nullptr || len == 0 || len > sizeof(g_recent_direct.bytes)) {
+        return;
+    }
+    memcpy(g_recent_direct.bytes, data, len);
+    g_recent_direct.len = len;
+    g_recent_direct.at = monotonic_ms();
+}
+
+bool is_recent_direct(const char *data, size_t len) {
+    if (data == nullptr || len == 0 || len != g_recent_direct.len) {
+        return false;
+    }
+    return monotonic_ms() - g_recent_direct.at <= 400 &&
+           memcmp(g_recent_direct.bytes, data, len) == 0;
+}
+
 void fake_EnglishDirect_OnCommit(void *self, const void *text, const void *box) {
     if (should_apply_english_direct()) {
         StdStrView value = parse_std_string(text);
@@ -1810,10 +1857,97 @@ void fake_EnglishDirect_OnCommit(void *self, const void *text, const void *box) 
             log_rate("skip EnglishDirect OnCommit echo", ++n);
             return;
         }
+        if (is_recent_direct(value.data, value.len)) {
+            static std::atomic<int> n{0};
+            log_rate("skip EnglishDirect OnCommit direct echo", ++n);
+            return;
+        }
+        bool has_letter = false;
+        if (value.data != nullptr) {
+            size_t n = value.len < 64 ? value.len : 64;
+            for (size_t i = 0; i < n; ++i) {
+                if (is_ascii_alnum(value.data[i])) {
+                    has_letter = true;
+                    break;
+                }
+            }
+        }
+        // 字母已经逐个上过屏。整段词不能再交回 OnCommit，否则 testG 会再写一遍。
+        // 纯符号留给原来的 OnCommit，只写一次。
+        if (has_letter && value.len != 1) {
+            static std::atomic<int> n{0};
+            log_rate("drop EnglishDirect hidden word", ++n);
+            return;
+        }
     }
     if (orig_EnglishDirect_OnCommit != nullptr) {
         orig_EnglishDirect_OnCommit(self, text, box);
     }
+}
+
+/**
+ * 1.5.8 的 ButtonChar::OnButtonUp 对 behavior==1 会调用 RunCharKey。
+ * 字母已经在抬键时直接上屏，再跑这条链路就是每个键都做一遍组词和候选。
+ * 返回 1 后原函数只收起界面。长按和上滑不经过这里。密码框仍走原函数。
+ */
+int fake_RunCharKey(void *self, int action, int key, const void *point, uint64_t time, int flag_a,
+                    int flag_b, const void *identity) {
+    if (should_swallow_english_preedit() && !is_password_box() &&
+        current_keyboard_behavior() == kBehaviorNormal) {
+        static std::atomic<int> n{0};
+        log_rate("skip ENG RunCharKey", ++n);
+        return 1;
+    }
+    if (orig_RunCharKey != nullptr) {
+        return orig_RunCharKey(self, action, key, point, time, flag_a, flag_b, identity);
+    }
+    return 0;
+}
+
+/**
+ * 上滑和长按气泡的唯一提交入口。原函数会把光标前的英文词和气泡字符合成一次
+ * CommitStringAsync，再跑完整 RunInput。词已经在屏幕上，这里只提交气泡文本，
+ * 然后执行原来的 void 回调（behavior 回到 0，气泡收起）。
+ */
+void fake_CommitCharSymbol(void *self, const void *symbol, const void *done) {
+    (void)self;
+    if (!should_swallow_english_preedit()) {
+        if (orig_CommitCharSymbol != nullptr) {
+            orig_CommitCharSymbol(self, symbol, done);
+        }
+        return;
+    }
+    StdStrView value = parse_std_string(symbol);
+    if (value.len > 0 && value.data != nullptr && orig_Board_CommitString != nullptr &&
+        BoardController_GetInstance != nullptr) {
+        void *bc = BoardController_GetInstance();
+        if (bc != nullptr) {
+            mark_skip_associate();
+            g_allow_direct_commit.fetch_add(1);
+            orig_Board_CommitString(bc, symbol);
+            g_allow_direct_commit.fetch_sub(1);
+            note_recent_direct(value.data, value.len);
+            if (value.len == 1 && is_ascii_alnum(value.data[0])) {
+                g_last_direct_ascii.store(static_cast<unsigned char>(value.data[0]));
+                g_last_direct_ascii_at_ms.store(monotonic_ms());
+            }
+            char head[9]{};
+            size_t n = value.len < 8 ? value.len : 8;
+            memcpy(head, value.data, n);
+            static std::atomic<int> logged{0};
+            int c = ++logged;
+            if (c <= 40 || (c % 20) == 0) {
+                char buf[96];
+                snprintf(buf, sizeof(buf), "CommitCharSymbol direct #%d len=%zu head=%s", c,
+                         value.len, head);
+                log_both(buf);
+            }
+        }
+    }
+    complete_ndk_void_fn(done, "CommitCharSymbol");
+    mark_skip_associate();
+    clear_english_candidate_state("CommitCharSymbol");
+    clear_english_engine_state("CommitCharSymbol");
 }
 
 void fake_Impl_CommitString(void *self, const void *str, int a, int b, const void *s1,
@@ -1822,12 +1956,10 @@ void fake_Impl_CommitString(void *self, const void *str, int a, int b, const voi
     if (should_block_english_bulk_commit(str)) {
         mark_skip_associate();
         clear_english_candidate_state("Impl::CommitStringAsync-block");
-        // 整段提交仍由 BoardController::CommitString 拦住。这里不代跑 function<void(bool)>，
-        // 那个调用在联想异步里会把进程打死。
-        (void) done;
-        (void) op;
-        (void) op2;
-        (void) tail;
+        // 上滑符号已经改由 CommitCharSymbol 提交，不再进入这里。
+        // 跑原函数会把已上屏的词送进 RunInput（卡，并且再写一遍）。
+        static std::atomic<int> n{0};
+        log_rate("drop bulk CommitStringAsync", ++n);
         return;
     }
     if (orig_Impl_CommitString) {
@@ -2765,6 +2897,11 @@ extern "C" int noensuggest_install_hooks(void) {
     do_hook("EnglishDirectInput::OnCommit", sym_EnglishDirect_OnCommit,
             reinterpret_cast<void *>(fake_EnglishDirect_OnCommit),
             reinterpret_cast<void **>(&orig_EnglishDirect_OnCommit), false);
+    do_hook("InputModel::RunCharKey", sym_RunCharKey, reinterpret_cast<void *>(fake_RunCharKey),
+            reinterpret_cast<void **>(&orig_RunCharKey), true);
+    do_hook("InputModel::CommitCharSymbol", sym_CommitCharSymbol,
+            reinterpret_cast<void *>(fake_CommitCharSymbol),
+            reinterpret_cast<void **>(&orig_CommitCharSymbol), true);
     do_hook("InputModel::OnUpdateEnglish26PreCommit", sym_OnUpdateEnglishPreCommit,
             reinterpret_cast<void *>(fake_OnUpdateEnglishPreCommit),
             reinterpret_cast<void **>(&orig_OnUpdateEnglishPreCommit), false);
