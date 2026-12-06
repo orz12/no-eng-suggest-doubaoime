@@ -68,6 +68,9 @@ const char *noensuggest_hook_status_map(void);
 /** 已解析的 keyboard_behavior 字段偏移；失败为 0。 */
 size_t noensuggest_behavior_offset(void);
 
+/** 当前 keyboard_behavior。1 普通，5 长按气泡，6 上滑。未就绪返回 -1。 */
+int noensuggest_get_keyboard_behavior(void);
+
 #ifdef __cplusplus
 }
 #endif

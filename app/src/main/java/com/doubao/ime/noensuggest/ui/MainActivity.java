@@ -398,6 +398,8 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
         TextView introduction = text(
                 "本模块面向官方豆包输入法，通过 LSPosed 在英文键盘下实现单字符直接上屏，"
                         + "并阻断英文预编辑、候选词、联想词与切换语言时的重复提交。"
+                        + "键盘上拖动光标或长按气泡左右选字时，不再把已经上屏的英文标成预编辑。"
+                        + "在键盘上滑动来移动光标时，仍可能出现预编辑下划线。"
                         + "中文拼音、中文候选与中文联想保持输入法原有行为。",
                 14f, colorPrimary, Typeface.NORMAL);
         introduction.setLineSpacing(dp(2), 1.2f);
@@ -1434,7 +1436,11 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                 ),
                 new HookSection(
                         "6. Java 预编辑末端",
-                        "在 Java 侧拦截 UpdatePreedit 与 finishPreedit，作为预编辑链路的最后一道保护。",
+                        "在 Java 侧拦截 UpdatePreedit 与 finishPreedit。"
+                                + "英文下 SetPreeditRange 与 setPreeditRangeWithResult 要给已上屏文字划范围时，"
+                                + "直接不调用原函数，因此键盘拖动光标、长按气泡左右选字不会再出现下划线。"
+                                + "两端相等的调用仍放行，那是在清除预编辑。"
+                                + "在键盘上滑动移动光标走的是另一条链路，仍可能进入预编辑。",
                         true, false
                 ),
                 new HookSection(
@@ -1480,7 +1486,9 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                 ),
                 new HookSection(
                         "11. 选区同步",
-                        "保留光标和选区同步，同时关闭英文场景下联想、纠错等副作用。",
+                        "保留光标和选区同步，同时关闭英文场景下联想、纠错等副作用。"
+                                + "点按输入框移动光标不会把已上屏英文标成预编辑。"
+                                + "在键盘上滑动移动光标仍可能出现下划线。",
                         false, false,
                         "English26Layout::OnSelectionUpdated"
                 ),

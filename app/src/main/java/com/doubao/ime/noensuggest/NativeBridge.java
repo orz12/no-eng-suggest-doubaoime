@@ -49,6 +49,8 @@ final class NativeBridge {
 
     static native int nativeGetInputMode();
 
+    static native int nativeGetKeyboardBehavior();
+
     static native int nativeHookOkCount();
 
     static native int nativeHookTotalCount();
@@ -162,6 +164,17 @@ final class NativeBridge {
         }
         try {
             return nativeGetInputMode();
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    static int getKeyboardBehaviorQuiet() {
+        if (!READY.get()) {
+            return -1;
+        }
+        try {
+            return nativeGetKeyboardBehavior();
         } catch (Throwable ignored) {
             return -1;
         }

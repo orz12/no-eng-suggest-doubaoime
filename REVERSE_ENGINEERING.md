@@ -174,6 +174,11 @@ Native 救援 `te` 后，Java 把下一条 `s` 误判为已处理回调，随后
    仅调用原尾链不会上屏，仅自行提交后 return 又会破坏 Shift 和长按状态。
 10. 密码框不得再走模块预提交。原 `OnButtonUp` 在 `IsPasswordBox && behavior==1`
     时已经 `CommitString`；重复预提交会让密码框每个字母上屏两次。
+11. 英文下 `KeyboardJni.SetPreeditRange` 与 `setPreeditRangeWithResult` 在
+    `before != after` 时不得调用原函数。原函数会 `setComposingRegion`，先调用再
+    `finishComposingText` 只会让下划线闪一下。`before == after` 是清除预编辑，必须放行。
+    键盘上滑动移动光标走 `InputModel::PrepareCursorSlide`，不在这条拦截里。
+    跳过整个 Prepare/Release 会连带光标移动，因此这条预编辑暂不改。
 
 ## 回归测试清单
 
@@ -181,7 +186,9 @@ Native 救援 `te` 后，Java 把下一条 `s` 误判为已处理回调，随后
 
 - 连续多轮输入普通小写，退格第一次就删除正文字符；
 - Shift 大写与大小写交替输入；
-- 长按气泡选择大写；
+- 长按气泡选择中间字母，以及左右拖到两侧字母时，已上屏文字不出现下划线；
+- 键盘上拖动移动光标后，已上屏文字不出现下划线；
+- 键盘上滑动移动光标仍可能出现下划线（已知，未改）；
 - 字母之间插入标点和上滑符号；
 - 输入后上滑退格一次清空；
 - 英文切中文、关闭输入视图和切换应用时不重复提交整词；

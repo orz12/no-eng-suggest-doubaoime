@@ -9,7 +9,8 @@ add_library(noensuggest SHARED
 find_package(shadowhook REQUIRED CONFIG)
 
 target_compile_features(noensuggest PRIVATE cxx_std_17)
-target_compile_options(noensuggest PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+# 保留异常展开表。英文直提会转调 libkeyboard，它的失败路径会抛异常穿过我们的帧。
+target_compile_options(noensuggest PRIVATE -Wall -Wextra -fno-rtti)
 
 target_link_libraries(noensuggest
     shadowhook::shadowhook

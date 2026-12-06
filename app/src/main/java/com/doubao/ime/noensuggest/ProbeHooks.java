@@ -2,7 +2,9 @@ package com.doubao.ime.noensuggest;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -23,6 +25,14 @@ final class ProbeHooks {
 
     private static volatile XposedModule sModule;
     private static volatile String sLastEngPreedit = "";
+    private static volatile Class<?> sKeyboardJni;
+    private static volatile Method sResetPreEditStart;
+    private static volatile boolean sEditorRegionHooked;
+    /**
+     * 编辑器类还没挂上时，不能调用原 setPreeditRangeWithResult（它会 setComposingRegion）。
+     * 这个值让 native PreeditResult::Accepts 把「标范围」当成已完成：bit62，且 bits[3:2] 为 1。
+     */
+    private static final long PREEDIT_RANGE_APPLIED_OK = 0x4000000000000004L;
 
     private ProbeHooks() {
     }
@@ -206,6 +216,42 @@ final class ProbeHooks {
                     + text.length() + " text=" + preview(text));
             return null;
         });
+
+        // 光标拖动和气泡左右拖选都会把光标前已上屏的字 setComposingRegion。
+        // 英文下不等这段调用发生，避免下划线先出现再被清掉。before==after 仍是清预编辑。
+        sKeyboardJni = jni;
+        hookEditorSetComposingRegion(module, jni);
+        hookStatic(module, jni, "SetPreeditRange", new Class<?>[]{int.class, int.class}, chain -> {
+            if (!shouldDropEnglishPreeditRange(chain)) {
+                return chain.proceed();
+            }
+            FileLogger.i(module, "ENG SetPreeditRange dropped before="
+                    + intArg(chain, 0) + " after=" + intArg(chain, 1));
+            resetEnglishPreeditAnchor();
+            return null;
+        });
+        hookStatic(module, jni, "setPreeditRangeWithResult",
+                new Class<?>[]{int.class, int.class, long.class}, chain -> {
+                    if (!shouldDropEnglishPreeditRange(chain)) {
+                        return chain.proceed();
+                    }
+                    FileLogger.i(module, "ENG setPreeditRangeWithResult dropped before="
+                            + intArg(chain, 0) + " after=" + intArg(chain, 1));
+                    resetEnglishPreeditAnchor();
+                    return PREEDIT_RANGE_APPLIED_OK;
+                });
+        hookStatic(module, jni, "updatePreeditWithResult",
+                new Class<?>[]{String.class, long.class}, chain -> {
+                    boolean swallow = shouldKeepEnglishComposingClear(jni);
+                    String text = stringArg(chain, 0);
+                    if (!swallow || text == null || text.isEmpty()) {
+                        return chain.proceed();
+                    }
+                    FileLogger.i(module, "ENG updatePreeditWithResult dropped len="
+                            + text.length() + " text=" + preview(text));
+                    resetEnglishPreeditAnchor();
+                    return null;
+                });
 
         // 上滑退格最终清除正文时会进入 ClearText。记录是否在第一次手势就到达此出口，
         // 并在成功清除后同步撤销 Java 侧的 preedit 镜像，避免后续去重状态残留。
@@ -539,6 +585,103 @@ final class ProbeHooks {
             return false;
         }
         return text.equals(last);
+    }
+
+    /** 英文且不在翻译面板：光标移动不得把已上屏文字标成预编辑。 */
+    private static boolean shouldKeepEnglishComposingClear(Class<?> jni) {
+        return isEnglishUi(jni) && !NativeBridge.isTranslateActiveQuiet();
+    }
+
+    /** before==after 是清预编辑，必须放行。只有真正要标一段范围时才拦截。 */
+    private static boolean shouldDropEnglishPreeditRange(XposedInterface.Chain chain) {
+        Class<?> jni = sKeyboardJni;
+        if (jni == null || !shouldKeepEnglishComposingClear(jni)) {
+            return false;
+        }
+        return intArg(chain, 0) != intArg(chain, 1);
+    }
+
+    private static void resetEnglishPreeditAnchor() {
+        Method reset = sResetPreEditStart;
+        if (reset == null) {
+            return;
+        }
+        try {
+            reset.invoke(null);
+        } catch (Throwable t) {
+            XposedModule module = sModule;
+            if (module != null) {
+                FileLogger.w(module, "reset preedit anchor failed: " + t.getMessage());
+            }
+        }
+    }
+
+    /**
+     * 从 ImeService 的返回值里找到真正调用 InputConnection.setComposingRegion 的包装类。
+     * 英文下这次调用直接返回，输入框不会画出下划线，也不再靠事后 finish 擦掉。
+     */
+    private static void hookEditorSetComposingRegion(XposedModule module, Class<?> jni) {
+        try {
+            try {
+                sResetPreEditStart = jni.getDeclaredMethod("resetPreEditStartPosition");
+                sResetPreEditStart.setAccessible(true);
+            } catch (Throwable t) {
+                FileLogger.w(module, "resetPreEditStartPosition missing: " + t.getMessage());
+            }
+            Field ime = jni.getDeclaredField("mImeService");
+            Class<?> service = ime.getType();
+            Set<Class<?>> seen = new HashSet<>();
+            Set<Class<?>> candidates = new HashSet<>();
+            collectRegionTypes(service.getMethods(), candidates);
+            collectRegionTypes(service.getDeclaredMethods(), candidates);
+            for (Class<?> type : candidates) {
+                hookRegionOnType(module, type, seen);
+            }
+            if (!sEditorRegionHooked) {
+                FileLogger.w(module, "editor setComposingRegion not found");
+            }
+        } catch (Throwable t) {
+            FileLogger.w(module, "editor setComposingRegion scan failed: " + t.getMessage());
+        }
+    }
+
+    private static void collectRegionTypes(Method[] methods, Set<Class<?>> out) {
+        if (methods == null) {
+            return;
+        }
+        for (Method method : methods) {
+            Class<?> ret = method.getReturnType();
+            if (ret != null && ret != void.class && !ret.isPrimitive()) {
+                out.add(ret);
+            }
+        }
+    }
+
+    private static void hookRegionOnType(XposedModule module, Class<?> type, Set<Class<?>> seen) {
+        Class<?> current = type;
+        while (current != null && current != Object.class && seen.add(current)) {
+            try {
+                Method region = current.getDeclaredMethod(
+                        "setComposingRegion", int.class, int.class);
+                module.hook(region).intercept(chain -> {
+                    Class<?> jni = sKeyboardJni;
+                    if (jni != null && shouldKeepEnglishComposingClear(jni)) {
+                        FileLogger.i(module, "ENG setComposingRegion blocked "
+                                + intArg(chain, 0) + "," + intArg(chain, 1));
+                        return Boolean.TRUE;
+                    }
+                    return chain.proceed();
+                });
+                sEditorRegionHooked = true;
+                FileLogger.i(module, "hooked " + current.getName() + ".setComposingRegion");
+            } catch (NoSuchMethodException ignored) {
+                // 继续向父类找
+            } catch (Throwable t) {
+                FileLogger.w(module, "hook setComposingRegion failed on "
+                        + current.getName() + ": " + t.getMessage());
+            }
+            current = current.getSuperclass();
+        }
     }
 
     private static void hookStatic(XposedModule module, Class<?> clazz, String name,

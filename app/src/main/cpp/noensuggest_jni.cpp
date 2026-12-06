@@ -50,6 +50,10 @@ static jint nativeGetInputMode(JNIEnv *, jclass) {
     return noensuggest_get_input_mode();
 }
 
+static jint nativeGetKeyboardBehavior(JNIEnv *, jclass) {
+    return noensuggest_get_keyboard_behavior();
+}
+
 
 
 static jint nativeHookOkCount(JNIEnv *, jclass) {
@@ -113,6 +117,8 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
              reinterpret_cast<void *>(nativeIsAllowDirectCommit)},
             {"nativeGetBoardType", "()I", reinterpret_cast<void *>(nativeGetBoardType)},
                         {"nativeGetInputMode", "()I", reinterpret_cast<void *>(nativeGetInputMode)},
+            {"nativeGetKeyboardBehavior", "()I",
+             reinterpret_cast<void *>(nativeGetKeyboardBehavior)},
             {"nativeHookOkCount", "()I", reinterpret_cast<void *>(nativeHookOkCount)},
             {"nativeHookTotalCount", "()I", reinterpret_cast<void *>(nativeHookTotalCount)},
             {"nativeHookFailCount", "()I", reinterpret_cast<void *>(nativeHookFailCount)},

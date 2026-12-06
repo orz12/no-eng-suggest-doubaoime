@@ -23,6 +23,10 @@ namespace {
 
 constexpr const char *kFileLogPath = "/sdcard/Download/DoubaoNoEnSuggest.log";
 constexpr int kBehaviorNormal = 1;
+/** 长按气泡滑选。收起前不得改回 1，也不得提前 CommitString。 */
+constexpr int kBehaviorLongPress = 5;
+/** 上滑符号。与长按一样由原手势状态机收尾。 */
+constexpr int kBehaviorSwipe = 6;
 /** ButtonEnglishChar 上 commit 字符串成员默认偏移；安装时会从 OnButtonUp 扫描覆盖。 */
 constexpr size_t kCommitStrOffsetFallback = 0x630;
 /** 仅用于扫描失败时记录；实际写入必须从 GetKeyboardBehavior 指令解出。 */
@@ -36,6 +40,16 @@ std::atomic<bool> g_input_ready{false};
 std::atomic<int> g_assoc_bypass{0};
 std::atomic<int> g_block_commit{0};
 thread_local int64_t g_lower_direct_at_ms = 0;
+/** Impl::Input 直提后转调原函数时的重入深度。 */
+thread_local int g_impl_input_depth = 0;
+/** 原函数回声提交同一个字母时丢掉，避免和直提重复上屏。 */
+thread_local int g_suppress_engine_letter = 0;
+/**
+ * Impl::Input 会异步调用 UpdateEnglishDirectInput。回调还在队列里时
+ * InputModel::Clear 会把 function<void()> 释放掉，随后 operator() 跳到坏地址。
+ */
+std::atomic<int> g_english_direct_pending{0};
+std::atomic<int64_t> g_english_direct_pending_at{0};
 std::atomic<int> g_last_direct_ascii{0};
 std::atomic<int64_t> g_last_direct_ascii_at_ms{0};
 /** unique-mode 源头拦截后的异常 preedit 次数，仅用于日志诊断。 */
@@ -103,49 +117,98 @@ pthread_mutex_t g_file_mu = PTHREAD_MUTEX_INITIALIZER;
 using FnInputModelGetInstance = void *(*)();
 using FnInputModelGetInputMode = int (*)(void *);
 using FnInputModelMarkSkip = void (*)(void *);
-using FnInputModelClear = void (*)(void *, int, int);
+/** 1.5.8：Clear(bool, bool, MainEngineOperation*)。空操作指针有独立分支，可以传 nullptr。 */
+using FnInputModelClear = void (*)(void *, int, int, void *);
 using FnWindowBoardGetInstance = void *(*)();
 using FnGetKeyboardBehavior = int (*)(void *);
 using FnBoardControllerGetInstance = void *(*)();
 using FnBoardCommitString = void (*)(void *, const void *);
-using FnBoardCommitAppendSymbol = void (*)(void *, const void *, int);
-using FnBoardCommitSymbol = void (*)(void *, const void *, int);
+/** 1.5.8 末尾追加 function<void(MainEngineOperation*, function<void()>)> const&。 */
+using FnBoardCommitAppendSymbol = void (*)(void *, const void *, int, const void *);
+using FnBoardCommitSymbol = void (*)(void *, const void *, int, const void *);
 using FnBoardFinishPreedit = void (*)(void *, int, int);
 using FnBoardUpdatePreedit = void (*)(void *, const void *);
 using FnHideTipBubble = void (*)(void *);
+using FnReleaseInputPermit = void (*)(void *, const void *);
 using FnOnButtonUp = void (*)(void *, uint64_t);
+/** 1.5.8：CommitInput(tagPOINT, function<void(MainEngineOperation*, function<void()>)> const&)。 */
+using FnCommitInput = void (*)(void *, uint64_t, const void *);
 using FnClicked = void (*)(void *);
 using FnVoidSelf = void (*)(void *);
-/** 1.4.6+：Associate(bool, string const&, bool)；旧版无末尾 bool。 */
-using FnAssociateOuter = void (*)(void *, int, const void *, int);
-using FnAssocRegs = int (*)(void *, void *, void *, void *, void *, void *, void *, void *);
-using FnOnAssociate = void (*)(void *, int, int, int);
+/** 1.5.8：Associate(bool, string const&, bool, MainEngineOperation*, MainEngineOperation*, function<void()>). */
+using FnAssociateOuter = void (*)(void *, int, const void *, int, void *, void *, const void *);
+/** 1.5.8：OnAssociate(bool, bool, bool, MainEngineOperation*, MainEngineOperation*, function<void()>). */
+using FnOnAssociate = void (*)(void *, int, int, int, void *, void *, const void *);
 using FnBoardAssociate = void (*)(void *);
-using FnDoCommit = void (*)(void *, const void *, int, const void *, const void *, const void *);
+/** 1.5.8：DoCommit/CommitToJava 末尾多一个 long。DoCommit 本体只剩 4 字节跳转。 */
+using FnDoCommit = void (*)(void *, const void *, int, const void *, const void *, const void *,
+                            int64_t);
 using FnCommitClipboardCand = void (*)(void *, const void *);
 using FnInputBoxGetInstance = void *(*)();
 using FnInputBoxSetPassword = void (*)(void *, int);
 using FnInputBoxIsPassword = int (*)(void *);
 using FnGetBoardType = int (*)(void *);
-using FnSetInputMode3 = void (*)(void *, int, int, int);
-using FnSetBoardTypeMode = void (*)(void *, int, int);
+/**
+ * 1.5.8：SetInputMode(InputMode, bool, bool, MainEngineOperation*,
+ * function<CommitOutcome(long)> const&, MainEngineOperation*, function<void()>, function<void()>).
+ * 非平凡 function / shared_ptr 按 AAPCS64 以指针传递。
+ */
+using FnSetInputMode3 = void (*)(void *, int, int, int, void *, const void *, void *, const void *,
+                                 const void *);
+/** 1.5.8：SetBoardType(InputMode, bool, MainEngineOperation*, function<void()>). */
+using FnSetBoardTypeMode = void (*)(void *, int, int, void *, const void *);
 using FnSetKeepComposition = void (*)(void *, int);
-using FnCandUpdateDisplay = void (*)(void *, int, int, int);
-using FnCandUpdateCandidate = void (*)(void *, int, int);
+/** 1.5.8：UpdateCandidateDisplay(bool, bool, bool, MainEngineOperation*, function<void()>, shared_ptr). */
+using FnCandUpdateDisplay = void (*)(void *, int, int, int, void *, const void *, const void *);
+/** 1.5.8：UpdateCandidate(bool, bool, MainEngineOperation*, function<void()>, shared_ptr). */
+using FnCandUpdateCandidate = void (*)(void *, int, int, void *, const void *, const void *);
 using FnCandOnAssociated = void (*)(void *, int, int, int);
+/**
+ * 1.5.8：UpdateComposition/UpdateComp(bool, bool, MainEngineOperation*, bool,
+ * MainEngineOperation*, function<void()>, shared_ptr).
+ */
+using FnCandUpdateComposition =
+        void (*)(void *, int, int, void *, int, void *, const void *, const void *);
+/** BoardController::PushCommitKeycode 在 1.5.8 签名未变。 */
 using FnInputCommitKeycode = void (*)(void *, int, const void *, int, uint64_t, const void *);
-using FnInputPushCommitKeycode =
-        void (*)(void *, int, const void *, int, uint64_t, const void *, int);
-using FnImplInput =
-        void (*)(void *, int, const void *, int, uint64_t, const void *, void *);
-using FnImplCommitString =
-        void (*)(void *, const void *, int, int, const void *, const void *, const void *, int);
-using FnAssociateSelectText =
-        void (*)(void *, const void *, const void *, const void *, int, int, const void *,
-                 const void *);
-using FnNotifyInt = void (*)(void *, int);
-using FnCandidateSnapshot =
-        void (*)(void *, const void *, const void *, int, int, int, int, int, int, int);
+/** 1.5.8：CommitKeycode 末尾追加两个 function const&。 */
+using FnCommitKeycodeEx = void (*)(void *, int, const void *, int, uint64_t, const void *,
+                                   const void *, const void *);
+/** 1.5.8：PushCommitKeycode 在原 bool 后追加三个 function const&，后两个在栈上。 */
+using FnInputPushCommitKeycode = void (*)(void *, int, const void *, int, uint64_t, const void *,
+                                          int, const void *, const void *, const void *);
+/**
+ * 1.5.8：Impl::Input 在原 callback 后追加 MainEngineOperation*、结果回调、bool 和三个 shared_ptr。
+ * 寄存器放不下的部分必须显式转发，否则中文按键会吃到垃圾栈参数。
+ */
+using FnImplInput = void (*)(void *, int, const void *, int, uint64_t, const void *, const void *,
+                             void *, const void *, int, const void *, const void *, const void *);
+/** 1.5.8：Impl::CommitString 改为 CommitStringAsync，末尾是两个引擎指针、function<void(bool)> 和 bool。 */
+using FnImplCommitString = void (*)(void *, const void *, int, int, const void *, const void *,
+                                    const void *, int, void *, void *, const void *, int);
+/** 1.5.8：AssociateSelectText 末尾追加 MainEngineOperation* 与 function<void()>，两者在栈上。 */
+using FnAssociateSelectText = void (*)(void *, const void *, const void *, const void *, int, int,
+                                       const void *, const void *, void *, const void *);
+/**
+ * Impl::AssociateSelectTextAsync：前 8 个参数在寄存器，栈上是引擎指针、
+ * function<void()> 和 function<bool()>。
+ */
+using FnImplAssociateSelectText = void (*)(void *, const void *, const void *, const void *, int,
+                                           int, const void *, const void *, void *, const void *,
+                                           const void *);
+/** 字符串在前的 AssociateAsync。栈上是两个引擎指针和 function<void(bool)>。 */
+using FnImplAssociateAsync1 = void (*)(void *, const void *, int, int, const void *, int,
+                                       const void *, int, void *, void *, const void *);
+/** 整数在前的 AssociateAsync。第 8 个参数起是引擎指针，function<void(bool)> 在栈上。 */
+using FnImplAssociateAsync2 = void (*)(void *, int, int, const void *, int, const void *, int,
+                                       void *, void *, const void *);
+using FnUpdateEnglishDirect = void (*)(void *, const void *, void *, const void *);
+using FnEnglishDirectOnCommit = void (*)(void *, const void *, const void *);
+/** 1.5.8：NotifyRefreshListener(int, MainEngineOperation*, function<void()>). */
+using FnNotifyInt = void (*)(void *, int, void *, const void *);
+/** 1.5.8：快照在原 7 个标志后追加 MainEngineOperation*、function、shared_ptr 和 bool。 */
+using FnCandidateSnapshot = void (*)(void *, const void *, const void *, int, int, int, int, int,
+                                     int, int, void *, const void *, const void *, int);
 using FnJniDoUpClearAction = void (*)(void *, void *, int, unsigned char);
 using FnTranslateGetInstance = void *(*)();
 using FnTranslateGetActivation = bool (*)(void *);
@@ -163,6 +226,7 @@ FnGetKeyboardBehavior WindowBoardView_GetKeyboardBehavior = nullptr;
 FnGetBoardType WindowBoardView_GetBoardType = nullptr;
 FnBoardControllerGetInstance BoardController_GetInstance = nullptr;
 FnHideTipBubble ButtonChar_HideTipBubble = nullptr;
+FnReleaseInputPermit MainEngine_ReleaseInputPermit = nullptr;
 FnVoidSelf CandidateRefresh_Clear = nullptr;
 FnVoidSelf CorrectionManager_ClearCorrections = nullptr;
 FnInputModelGetInstance CandidateRefresh_GetInstance = nullptr;
@@ -181,6 +245,8 @@ void *sym_InputModel_CommitKeycode = nullptr;
 void *sym_InputModel_PushCommitKeycode = nullptr;
 void *sym_Impl_Input = nullptr;
 void *sym_Impl_CommitString = nullptr;
+void *sym_UpdateEnglishDirect = nullptr;
+void *sym_EnglishDirect_OnCommit = nullptr;
 void *sym_OnUpdateEnglishPreCommit = nullptr;
 void *sym_PushCommit_OnButtonUp = nullptr;
 void *sym_BtnChar_LongPress = nullptr;
@@ -218,7 +284,6 @@ void *sym_AssociateSelectText = nullptr;
 void *sym_ImplAssociateSelectText = nullptr;
 void *sym_OnAssociate = nullptr;
 void *sym_BoardAssociate = nullptr;
-void *sym_NotifyUpdateAssociations = nullptr;
 void *sym_Board_FinishPreedit = nullptr;
 void *sym_Board_UpdatePreedit = nullptr;
 void *sym_Board_CommitString = nullptr;
@@ -234,13 +299,15 @@ void *sym_SetKeepComposition = nullptr;
 
 FnOnButtonUp orig_OnButtonUp = nullptr;
 FnOnButtonUp orig_ButtonChar_OnButtonUp = nullptr;
-FnOnButtonUp orig_ButtonChar_CommitInput = nullptr;
-FnInputCommitKeycode orig_Board_CommitKeycode = nullptr;
+FnCommitInput orig_ButtonChar_CommitInput = nullptr;
+FnCommitKeycodeEx orig_Board_CommitKeycode = nullptr;
 FnInputCommitKeycode orig_Board_PushCommitKeycode = nullptr;
-FnInputCommitKeycode orig_InputModel_CommitKeycode = nullptr;
+FnCommitKeycodeEx orig_InputModel_CommitKeycode = nullptr;
 FnInputPushCommitKeycode orig_InputModel_PushCommitKeycode = nullptr;
 FnImplInput orig_Impl_Input = nullptr;
 FnImplCommitString orig_Impl_CommitString = nullptr;
+FnUpdateEnglishDirect orig_UpdateEnglishDirect = nullptr;
+FnEnglishDirectOnCommit orig_EnglishDirect_OnCommit = nullptr;
 FnVoidSelf orig_OnUpdateEnglishPreCommit = nullptr;
 FnOnButtonUp orig_PushCommit_OnButtonUp = nullptr;
 FnOnButtonUp orig_ButtonChar_LongPress = nullptr;
@@ -257,23 +324,22 @@ FnVoidSelf orig_English26_OnSelectionUpdated = nullptr;
 FnCandUpdateDisplay orig_Cand_UpdateDisplay = nullptr;
 FnCandUpdateCandidate orig_Cand_UpdateCandidate = nullptr;
 FnCandOnAssociated orig_Cand_OnAssociated = nullptr;
-FnCandUpdateCandidate orig_Cand_UpdateComposition = nullptr;
+FnCandUpdateComposition orig_Cand_UpdateComposition = nullptr;
 FnNotifyInt orig_CandidateRefresh_Notify = nullptr;
 FnVoidSelf orig_CandidateRefresh_NotifyCommit = nullptr;
 FnCandidateSnapshot orig_CandidateContainer_Snapshot = nullptr;
-FnCandUpdateCandidate orig_CandidateComposition_Update = nullptr;
+FnCandUpdateComposition orig_CandidateComposition_Update = nullptr;
 FnVoidSelf Cand_SwitchToIdle = nullptr;
 using FnGetCandInstance = void *(*)();
 FnGetCandInstance CandToolbar_GetInstance = nullptr;
 FnBoardUpdatePreedit orig_Callback_UpdatePreedit = nullptr;
 FnAssociateOuter orig_AssociateOuter = nullptr;
-FnAssocRegs orig_ImplAssociate1 = nullptr;
-FnAssocRegs orig_ImplAssociate2 = nullptr;
+FnImplAssociateAsync1 orig_ImplAssociate1 = nullptr;
+FnImplAssociateAsync2 orig_ImplAssociate2 = nullptr;
 FnAssociateSelectText orig_AssociateSelectText = nullptr;
-FnAssociateSelectText orig_ImplAssociateSelectText = nullptr;
+FnImplAssociateSelectText orig_ImplAssociateSelectText = nullptr;
 FnOnAssociate orig_OnAssociate = nullptr;
 FnBoardAssociate orig_BoardAssociate = nullptr;
-FnVoidSelf orig_NotifyUpdateAssociations = nullptr;
 FnBoardFinishPreedit orig_Board_FinishPreedit = nullptr;
 FnBoardUpdatePreedit orig_Board_UpdatePreedit = nullptr;
 FnBoardCommitString orig_Board_CommitString = nullptr;
@@ -330,6 +396,7 @@ void force_candidate_idle(const char *reason);
 void clear_english_candidate_state(const char *reason);
 void clear_english_engine_state(const char *reason);
 void reset_keyboard_behavior(const char *reason);
+bool release_held_input_permit(void *op);
 int64_t monotonic_ms();
 
 int current_board_type() {
@@ -627,8 +694,8 @@ bool resolve_symbols() {
             dynsym_find(&idx, "_ZNK8keyboard10InputModel8IsTypingEv", false));
     InputModel_MarkSkip = reinterpret_cast<FnInputModelMarkSkip>(dynsym_find(
             &idx, "_ZN8keyboard10InputModel34MarkSkipNextEnglishCommitAssociateEv", true));
-    InputModel_Clear = reinterpret_cast<FnInputModelClear>(
-            dynsym_find(&idx, "_ZN8keyboard10InputModel5ClearEbb", true));
+    InputModel_Clear = reinterpret_cast<FnInputModelClear>(dynsym_find(
+            &idx, "_ZN8keyboard10InputModel5ClearEbbPNS_19MainEngineOperationE", true));
     WindowBoardView_GetInstance = reinterpret_cast<FnWindowBoardGetInstance>(
             dynsym_find(&idx, "_ZN2ui15WindowBoardView11GetInstanceEv", true));
     WindowBoardView_GetKeyboardBehavior = reinterpret_cast<FnGetKeyboardBehavior>(
@@ -639,6 +706,11 @@ bool resolve_symbols() {
             dynsym_find(&idx, "_ZN10controller15BoardController11GetInstanceEv", true));
     ButtonChar_HideTipBubble = reinterpret_cast<FnHideTipBubble>(
             dynsym_find(&idx, "_ZN2ui10ButtonChar13HideTipBubbleEv", false));
+    MainEngine_ReleaseInputPermit = reinterpret_cast<FnReleaseInputPermit>(dynsym_find(
+            &idx,
+            "_ZN8keyboard19MainEngineOperation18ReleaseInputPermitERKNSt6__ndk110shared_ptrINS0_"
+            "11InputPermitEEE",
+            false));
     CandidateRefresh_GetInstance = reinterpret_cast<FnInputModelGetInstance>(dynsym_find(
             &idx, "_ZN8keyboard23CandidateRefreshManager11GetInstanceEv", false));
     CandidateRefresh_Clear = reinterpret_cast<FnVoidSelf>(
@@ -660,12 +732,16 @@ bool resolve_symbols() {
             dynsym_find(&idx, "_ZN2ui17ButtonEnglishChar10OnButtonUpENS_8tagPOINTE", true);
     sym_BtnChar_OnButtonUp =
             dynsym_find(&idx, "_ZN2ui10ButtonChar10OnButtonUpENS_8tagPOINTE", true);
-    sym_BtnChar_CommitInput =
-            dynsym_find(&idx, "_ZN2ui10ButtonChar11CommitInputENS_8tagPOINTE", true);
+    sym_BtnChar_CommitInput = dynsym_find(
+            &idx,
+            "_ZN2ui10ButtonChar11CommitInputENS_8tagPOINTERKNSt6__ndk18functionIFvPN8keyboard19"
+            "MainEngineOperationENS3_IFvvEEEEEE",
+            true);
     sym_Board_CommitKeycode = dynsym_find(
             &idx,
             "_ZN10controller15BoardController13CommitKeycodeEiRKNSt6__ndk14pairIssEEbmRKNS1_"
-            "12basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE",
+            "12basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_8functionIFvvEEERKNSE_"
+            "IFvPN8keyboard19MainEngineOperationESG_EEE",
             false);
     sym_Board_PushCommitKeycode = dynsym_find(
             &idx,
@@ -675,22 +751,40 @@ bool resolve_symbols() {
     sym_InputModel_CommitKeycode = dynsym_find(
             &idx,
             "_ZN8keyboard10InputModel13CommitKeycodeEiRKNSt6__ndk14pairIssEEbmRKNS1_"
-            "12basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE",
+            "12basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_8functionIFvvEEERKNSE_"
+            "IFvPNS_19MainEngineOperationESG_EEE",
             false);
     sym_InputModel_PushCommitKeycode = dynsym_find(
             &idx,
             "_ZN8keyboard10InputModel17PushCommitKeycodeEiRKNSt6__ndk14pairIssEEbmRKNS1_"
-            "12basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEb",
+            "12basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEbRKNS1_8functionIFvvEEERKNSE_"
+            "IFvPNS_19MainEngineOperationESG_EEESI_",
             false);
     sym_Impl_Input = dynsym_find(
             &idx,
             "_ZN8keyboard10InputModel4Impl5InputEiRKNSt6__ndk14pairIssEEbmRKNS2_"
-            "12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS2_8functionIFvSE_EEE",
+            "12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS2_8functionIFNSF_IFvvEEESE_"
+            "RKNSF_IFvSH_EEEEEEPNS_19MainEngineOperationENSF_IFvN5shell15KeyHandleResultEEEEbNS2_"
+            "10shared_ptrINSQ_15CandidateCommitEEENSU_INS1_20KeycodeCommitContextEEENSU_INS1_"
+            "10SpaceInputEEE",
             false);
+    // 1.5.8 同步 CommitString 已不导出，整段提交走 CommitStringAsync。
     sym_Impl_CommitString = dynsym_find(
             &idx,
-            "_ZN8keyboard10InputModel4Impl12CommitStringERKNSt6__ndk112basic_stringIcNS2_"
-            "11char_traitsIcEENS2_9allocatorIcEEEEbbSA_SA_SA_b",
+            "_ZN8keyboard10InputModel4Impl17CommitStringAsyncERKNSt6__ndk112basic_stringIcNS2_"
+            "11char_traitsIcEENS2_9allocatorIcEEEEbbSA_SA_SA_bPNS_19MainEngineOperationESC_"
+            "NS2_8functionIFvbEEEb",
+            false);
+    sym_UpdateEnglishDirect = dynsym_find(
+            &idx,
+            "_ZN8keyboard10InputModel4Impl24UpdateEnglishDirectInputERKNSt6__ndk112basic_string"
+            "IcNS2_11char_traitsIcEENS2_9allocatorIcEEEEPNS_19MainEngineOperationENS2_8function"
+            "IFvvEEE",
+            false);
+    sym_EnglishDirect_OnCommit = dynsym_find(
+            &idx,
+            "_ZN8keyboard18EnglishDirectInput8OnCommitERKNSt6__ndk112basic_stringIcNS1_"
+            "11char_traitsIcEENS1_9allocatorIcEEEES9_",
             false);
     sym_OnUpdateEnglishPreCommit = dynsym_find(
             &idx, "_ZN8keyboard10InputModel26OnUpdateEnglish26PreCommitEv", false);
@@ -729,30 +823,51 @@ bool resolve_symbols() {
     sym_Space_OnButtonUp =
             dynsym_find(&idx, "_ZN2ui11ButtonSpace17OnButtonUpHandlerENS_8tagPOINTE", true);
     sym_Cand_UpdateDisplay = dynsym_find(
-            &idx, "_ZN6center22CandidateToolbarCenter22UpdateCandidateDisplayEbbb", false);
+            &idx,
+            "_ZN6center22CandidateToolbarCenter22UpdateCandidateDisplayEbbbPN8keyboard19"
+            "MainEngineOperationENSt6__ndk18functionIFvvEEENS4_10shared_ptrINS1_18"
+            "CandidatePageReuseEEE",
+            false);
     sym_Cand_UpdateCandidate = dynsym_find(
-            &idx, "_ZN6center22CandidateToolbarCenter15UpdateCandidateEbb", false);
+            &idx,
+            "_ZN6center22CandidateToolbarCenter15UpdateCandidateEbbPN8keyboard19"
+            "MainEngineOperationENSt6__ndk18functionIFvvEEENS4_10shared_ptrINS_19"
+            "CompositionPresenceEEE",
+            false);
     sym_Cand_OnAssociated = dynsym_find(
             &idx, "_ZN6center22CandidateToolbarCenter12OnAssociatedEN8keyboard11InputStatusEbb",
             false);
     sym_Cand_UpdateComposition = dynsym_find(
-            &idx, "_ZN6center22CandidateToolbarCenter17UpdateCompositionEbb", false);
+            &idx,
+            "_ZN6center22CandidateToolbarCenter17UpdateCompositionEbbPN8keyboard19"
+            "MainEngineOperationEbS3_NSt6__ndk18functionIFvvEEENS4_10shared_ptrINS_19"
+            "CompositionPresenceEEE",
+            false);
     sym_Cand_SwitchToIdle = dynsym_find(
             &idx, "_ZN6center22CandidateToolbarCenter30SwitchToIdleForAssociateConfigEv", false);
     Cand_SwitchToIdle = reinterpret_cast<FnVoidSelf>(sym_Cand_SwitchToIdle);
     CandToolbar_GetInstance = reinterpret_cast<FnGetCandInstance>(dynsym_find(
             &idx, "_ZN6center22CandidateToolbarCenter11GetInstanceEv", false));
     sym_CandidateRefresh_Notify = dynsym_find(
-            &idx, "_ZN8keyboard23CandidateRefreshManager21NotifyRefreshListenerEi", false);
+            &idx,
+            "_ZN8keyboard23CandidateRefreshManager21NotifyRefreshListenerEiPNS_19"
+            "MainEngineOperationENSt6__ndk18functionIFvvEEE",
+            false);
     sym_CandidateRefresh_NotifyCommit = dynsym_find(
             &idx, "_ZN8keyboard23CandidateRefreshManager27NotifyCommitStringListenersEv", false);
     sym_CandidateContainer_Snapshot = dynsym_find(
             &idx,
             "_ZN6center24CandidateContainerCenter27BuildAndPushAndroidSnapshotERKNSt6__ndk16vector"
-            "INS0_14CorrectionItemENS1_9allocatorIS3_EEEERKNS2_IN5shell8CandDataENS4_ISA_EEEEbbibibb",
+            "INS0_14CorrectionItemENS1_9allocatorIS3_EEEERKNS2_IN5shell8CandDataENS4_ISA_EEEEbbibibb"
+            "PN8keyboard19MainEngineOperationENS1_8functionIFvvEEENS1_10shared_ptrINSF_17"
+            "CandidatePageReadEEEb",
             false);
     sym_CandidateComposition_Update = dynsym_find(
-            &idx, "_ZN6center26CandidateCompositionCenter10UpdateCompEbb", false);
+            &idx,
+            "_ZN6center26CandidateCompositionCenter10UpdateCompEbbPN8keyboard19"
+            "MainEngineOperationEbS3_NSt6__ndk18functionIFvvEEENS4_10shared_ptrINS_19"
+            "CompositionPresenceEEE",
+            false);
     sym_Callback_UpdatePreedit = dynsym_find(
             &idx,
             "_ZN8keyboard20KeyboardCallbackImpl13UpdatePreeditERKNSt6__ndk112basic_stringIcNS1_"
@@ -761,33 +876,41 @@ bool resolve_symbols() {
     sym_AssociateOuter = dynsym_find(
             &idx,
             "_ZN8keyboard10InputModel9AssociateEbRKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_"
-            "9allocatorIcEEEEb",
+            "9allocatorIcEEEEbPNS_19MainEngineOperationESB_NS1_8functionIFvvEEE",
             true);
     sym_ImplAssociate1 = dynsym_find(
             &idx,
-            "_ZN8keyboard10InputModel4Impl9AssociateERKNSt6__ndk112basic_stringIcNS2_11char_traitsIcEENS2_"
-            "9allocatorIcEEEEibSA_bSA_b",
+            "_ZN8keyboard10InputModel4Impl14AssociateAsyncERKNSt6__ndk112basic_stringIcNS2_"
+            "11char_traitsIcEENS2_9allocatorIcEEEEibSA_bSA_bPNS_19MainEngineOperationESC_NS2_"
+            "8functionIFvbEEE",
             false);
     sym_ImplAssociate2 = dynsym_find(
             &idx,
-            "_ZN8keyboard10InputModel4Impl9AssociateEibRKNSt6__ndk112basic_stringIcNS2_11char_traitsIcEENS2_"
-            "9allocatorIcEEEEbSA_b",
+            "_ZN8keyboard10InputModel4Impl14AssociateAsyncEibRKNSt6__ndk112basic_stringIcNS2_"
+            "11char_traitsIcEENS2_9allocatorIcEEEEbSA_bPNS_19MainEngineOperationESC_NS2_"
+            "8functionIFvbEEE",
             false);
     sym_AssociateSelectText = dynsym_find(
             &idx,
             "_ZN8keyboard10InputModel19AssociateSelectTextERKNSt6__ndk112basic_stringIcNS1_"
-            "11char_traitsIcEENS1_9allocatorIcEEEERKNS1_6vectorIS7_NS5_IS7_EEEES9_bbS9_S9_",
+            "11char_traitsIcEENS1_9allocatorIcEEEERKNS1_6vectorIS7_NS5_IS7_EEEES9_bbS9_S9_PNS_"
+            "19MainEngineOperationENS1_8functionIFvvEEE",
             false);
+    // 1.5.8 同步 AssociateSelectText 改为 Async，外层钩子盖不住直接调用。
     sym_ImplAssociateSelectText = dynsym_find(
             &idx,
-            "_ZN8keyboard10InputModel4Impl19AssociateSelectTextERKNSt6__ndk112basic_stringIcNS2_"
-            "11char_traitsIcEENS2_9allocatorIcEEEERKNS2_6vectorIS8_NS6_IS8_EEEESA_bbSA_SA_",
+            "_ZN8keyboard10InputModel4Impl24AssociateSelectTextAsyncERKNSt6__ndk112basic_string"
+            "IcNS2_11char_traitsIcEENS2_9allocatorIcEEEERKNS2_6vectorIS8_NS6_IS8_EEEESA_bbSA_SA_"
+            "PNS_19MainEngineOperationENS2_8functionIFvvEEENSI_IFbvEEE",
             false);
-    sym_OnAssociate = dynsym_find(&idx, "_ZN8keyboard10InputModel11OnAssociateEbbb", false);
+    sym_OnAssociate = dynsym_find(
+            &idx,
+            "_ZN8keyboard10InputModel11OnAssociateEbbbPNS_19MainEngineOperationES2_NSt6__ndk18"
+            "functionIFvvEEE",
+            false);
     sym_BoardAssociate =
             dynsym_find(&idx, "_ZN10controller15BoardController9AssociateEv", false);
-    sym_NotifyUpdateAssociations = dynsym_find(
-            &idx, "_ZN8keyboard20KeyboardCallbackImpl24NotifyUpdateAssociationsEv", false);
+    // KeyboardCallbackImpl::NotifyUpdateAssociations 在 1.5.8 已删除，候选栏走 Snapshot。
     sym_Board_FinishPreedit =
             dynsym_find(&idx, "_ZN10controller15BoardController13FinishPreeditEbb", true);
     sym_Board_UpdatePreedit = dynsym_find(
@@ -803,17 +926,20 @@ bool resolve_symbols() {
     sym_Board_CommitAppendSymbol = dynsym_find(
             &idx,
             "_ZN10controller15BoardController18CommitAppendSymbolERKNSt6__ndk112basic_stringIcNS1_"
-            "11char_traitsIcEENS1_9allocatorIcEEEEb",
+            "11char_traitsIcEENS1_9allocatorIcEEEEbRKNS1_8functionIFvPN8keyboard19"
+            "MainEngineOperationENSA_IFvvEEEEEE",
             true);
     sym_Board_CommitSymbol = dynsym_find(
             &idx,
             "_ZN10controller15BoardController12CommitSymbolERKNSt6__ndk112basic_stringIcNS1_"
-            "11char_traitsIcEENS1_9allocatorIcEEEEb",
+            "11char_traitsIcEENS1_9allocatorIcEEEEbRKNS1_8functionIFvPN8keyboard19"
+            "MainEngineOperationENSA_IFvvEEEEEE",
             false);
+    // 1.5.8：DoCommit 只剩 `b CommitToJava@plt`（4 字节），inline hook 放不进去。
     sym_DoCommit = dynsym_find(
             &idx,
-            "_ZN8keyboard20KeyboardCallbackImpl8DoCommitERKNSt6__ndk112basic_stringIcNS1_"
-            "11char_traitsIcEENS1_9allocatorIcEEEEiS9_S9_S9_",
+            "_ZN8keyboard20KeyboardCallbackImpl12CommitToJavaERKNSt6__ndk112basic_stringIcNS1_"
+            "11char_traitsIcEENS1_9allocatorIcEEEEiS9_S9_S9_l",
             true);
     // 工具栏/候选剪贴板条目上屏入口；必须放行，否则英文 bulk 闸会吞掉粘贴。
     sym_CommitClipboardCand = dynsym_find(
@@ -821,15 +947,21 @@ bool resolve_symbols() {
             "_ZN6center24CandidateContainerCenter19CommitClipboardCandERKNSt6__ndk112basic_"
             "stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE",
             false);
-    sym_InputModel_SetInputMode =
-            dynsym_find(&idx, "_ZN8keyboard10InputModel12SetInputModeENS_9InputModeEbb", false);
+    sym_InputModel_SetInputMode = dynsym_find(
+            &idx,
+            "_ZN8keyboard10InputModel12SetInputModeENS_9InputModeEbbPNS_19MainEngineOperationERKNSt6_"
+            "_ndk18functionIFNS_13CommitOutcomeElEEES3_NS5_IFvvEEESC_",
+            false);
     sym_WindowBoard_SetBoardTypeMode = dynsym_find(
-            &idx, "_ZN2ui15WindowBoardView12SetBoardTypeEN8keyboard9InputModeEb", false);
+            &idx,
+            "_ZN2ui15WindowBoardView12SetBoardTypeEN8keyboard9InputModeEbPNS1_19"
+            "MainEngineOperationENSt6__ndk18functionIFvvEEE",
+            false);
     sym_SwitchCnEn_OnButtonUp =
             dynsym_find(&idx, "_ZN2ui26ButtonSwitchChineseEnglish10OnButtonUpENS_8tagPOINTE", false);
     sym_SwitchBoard_OnButtonUp =
             dynsym_find(&idx, "_ZN2ui17ButtonSwitchBoard10OnButtonUpENS_8tagPOINTE", false);
-    // 1.5.3 函数体只有 12 字节（ldr/strb/ret），ShadowHook 无法 inline。
+    // 1.5.8 函数体是 8 字节（ldr + b Impl），ShadowHook 无法 inline。
     // 切换路径仍直接调用它把 KeepComposition 写成 0。
     sym_SetKeepComposition = dynsym_find(
             &idx, "_ZN8keyboard10InputModel33SetKeepCompositionOnEnglishSwitchEb", false);
@@ -900,6 +1032,18 @@ void reset_keyboard_behavior(const char *reason) {
         log_rate("behavior offset verify mismatch", ++mismatch);
         return;
     }
+    // 5/6 是长按气泡和上滑手势。写成 1 后，原逻辑不再收起气泡。
+    if (before == kBehaviorLongPress || before == kBehaviorSwipe) {
+        static std::atomic<int> keep{0};
+        int k = ++keep;
+        if (k <= 40 || (k % 20) == 0) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "keep gesture behavior #%d value=%d reason=%s", k, before,
+                     reason ? reason : "?");
+            log_both(buf);
+        }
+        return;
+    }
     if (before != kBehaviorNormal) {
         *slot = kBehaviorNormal;
     }
@@ -917,6 +1061,10 @@ void reset_keyboard_behavior(const char *reason) {
  * 英文键盘 UI 判定：boardType==2 为英文 26 键（日志已验证）；
  * 辅以 GetInputMode。比 Java IsEnglishKeyboard 稳定（后者切语言后会误变 false）。
  */
+bool is_gesture_behavior(int behavior) {
+    return behavior == kBehaviorLongPress || behavior == kBehaviorSwipe;
+}
+
 bool is_english_ui() {
     int board = current_board_type();
     if (board == 2) {
@@ -1054,10 +1202,45 @@ void mark_skip_associate() {
     }
 }
 
+void arm_english_direct_pending() {
+    int prev = g_english_direct_pending.fetch_add(1);
+    if (prev <= 0) {
+        g_english_direct_pending_at.store(monotonic_ms());
+    }
+}
+
+void finish_english_direct_pending(const char *reason) {
+    int cur = g_english_direct_pending.load();
+    if (cur <= 0) {
+        return;
+    }
+    int left = g_english_direct_pending.fetch_sub(1) - 1;
+    if (left > 0) {
+        return;
+    }
+    g_english_direct_pending.store(0);
+    clear_english_engine_state(reason);
+}
+
 /** 真正清除 InputModel/Impl 的 typing buffer；候选管理器 Clear 不能替代它。 */
 void clear_english_engine_state(const char *reason) {
     if (InputModel_Clear == nullptr || InputModel_GetInstance == nullptr) {
         return;
+    }
+    int pending = g_english_direct_pending.load();
+    if (pending > 0 && monotonic_ms() - g_english_direct_pending_at.load() < 2000) {
+        static std::atomic<int> skip{0};
+        int c = ++skip;
+        if (c <= 40 || (c % 10) == 0) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "defer clear ENG engine #%d pending=%d reason=%s", c, pending,
+                     reason ? reason : "?");
+            log_both(buf);
+        }
+        return;
+    }
+    if (pending > 0) {
+        g_english_direct_pending.store(0);
     }
     // 仅在 DelayRefreshResponse 调用栈内禁止 Clear：此时 Clear 会重入 TranslateText
     // 造成死锁。翻译面板其它时刻（退格/空格/手势收尾）必须允许清残留词态，
@@ -1083,7 +1266,7 @@ void clear_english_engine_state(const char *reason) {
         return;
     }
     ++reenter;
-    InputModel_Clear(im, 0, 0);
+    InputModel_Clear(im, 0, 0, nullptr);
     --reenter;
     static std::atomic<int> n{0};
     int c = ++n;
@@ -1144,7 +1327,18 @@ bool should_block_english_bulk_commit(const void *str) {
     }
     // 原始 ButtonEnglishChar::OnButtonUp 通过这条链提交当前单字符；只拦截
     // OIME 残留形成的多字符整词，不能把正常抬键尾链一并吞掉。
+    // Impl::Input 直提后会把原函数跑完，这里只丢掉它回声的同一个字母。
     if (v.len == 1) {
+        if (g_suppress_engine_letter > 0 && is_ascii_alnum(v.data[0])) {
+            static std::atomic<int> echo{0};
+            int c = ++echo;
+            if (c <= 40 || (c % 20) == 0) {
+                char buf[96];
+                snprintf(buf, sizeof(buf), "block engine letter echo #%d char=%c", c, v.data[0]);
+                log_both(buf);
+            }
+            return true;
+        }
         return false;
     }
     bool has_alnum = false;
@@ -1163,6 +1357,33 @@ bool should_block_english_bulk_commit(const void *str) {
     snprintf(buf, sizeof(buf), "block bulk commit #%d len=%zu head=%.16s", c, v.len, v.data);
     log_both(buf);
     return true;
+}
+
+/**
+ * 1.5.8 的 libkeyboard 静态链接 libc++：function 对象 0x28 字节，可调用目标在 +0x20。
+ * operator() 是 __base 虚表第 7 项（+0x30）。空 function 的目标指针为 nullptr。
+ * 英文路径跳过界面刷新时必须把 function<void()> 跑完，否则引擎许可不会释放，键盘不再收键。
+ */
+void complete_ndk_void_fn(const void *fn, const char *reason) {
+    if (fn == nullptr) {
+        return;
+    }
+    void *target = *reinterpret_cast<void *const *>(reinterpret_cast<const uint8_t *>(fn) + 0x20);
+    if (target == nullptr) {
+        return;
+    }
+    void **vt = *reinterpret_cast<void ***>(target);
+    if (vt == nullptr || vt[6] == nullptr) {
+        return;
+    }
+    static std::atomic<int> n{0};
+    int c = ++n;
+    if (c <= 40 || (c % 20) == 0) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "complete engine fn #%d reason=%s", c, reason ? reason : "?");
+        log_both(buf);
+    }
+    reinterpret_cast<void (*)(void *)>(vt[6])(target);
 }
 
 bool commit_button_string(void *button, size_t str_off) {
@@ -1257,14 +1478,14 @@ bool commit_ascii_keycode(int keycode, const char *source, bool expect_ui_tail =
  * 1.4.1 在 ButtonChar::OnButtonDown 内就调用 CommitInput 把字母送入英文引擎，
  * 比 OnButtonUp 的直接提交更早。必须在这个源头短路，否则只会隐藏 preedit。
  */
-void fake_ButtonChar_CommitInput(void *self, uint64_t point) {
+void fake_ButtonChar_CommitInput(void *self, uint64_t point, const void *engine_cb) {
     if (should_apply_english_direct()) {
         static std::atomic<int> n{0};
         log_rate("block ENG ButtonChar::CommitInput preedit source", ++n);
         return;
     }
     if (orig_ButtonChar_CommitInput) {
-        orig_ButtonChar_CommitInput(self, point);
+        orig_ButtonChar_CommitInput(self, point, engine_cb);
     }
 }
 
@@ -1314,9 +1535,18 @@ void fake_OnButtonUp(void *self, uint64_t point) {
     }
     orig_OnButtonUp(self, point);
     mark_skip_associate();
+    // 长按/上滑的气泡要等原手势把选中字符提交完才收。这里清候选或改 behavior
+    // 都会让气泡停在屏幕上。
+    if (is_gesture_behavior(behavior)) {
+        if (ButtonChar_HideTipBubble != nullptr) {
+            ButtonChar_HideTipBubble(self);
+        }
+        static std::atomic<int> n{0};
+        log_rate("EngChar gesture tail hide bubble", ++n);
+        return;
+    }
     clear_english_candidate_state("EngChar-tail");
-    // 长按(5)/上滑(6) 走原路径提交大写或符号时，引擎可能留下不可见词态；
-    // 普通直提(1) 也会残留，收尾统一清掉，避免空格/退格多按一次。
+    // 普通直提也会残留不可见词态，收尾清掉，避免空格/退格多按一次。
     if (eng) {
         clear_english_engine_state("EngChar-tail");
         discard_preedit_once("EngChar-tail");
@@ -1405,20 +1635,21 @@ void fake_English26_OnSelectionUpdated(void *self) {
  * BoardController 是两者之间稳定的一层；在这里直接提交 ASCII 字符，确保按键不会
  * 进入英文组词引擎。该调用已位于 UI 尾链内，不设置“等待 UI 重复事件”标记。
  */
-void fake_Board_CommitKeycode(void *self, int keycode, const void *point, int flag,
-                             uint64_t time, const void *extra) {
-    if (is_english_ui() &&
+void fake_Board_CommitKeycode(void *self, int keycode, const void *point, int flag, uint64_t time,
+                             const void *extra, const void *done, const void *engine_cb) {
+    if (is_english_ui() && !is_gesture_behavior(current_keyboard_behavior()) &&
         commit_ascii_keycode(keycode, "BoardController::CommitKeycode", false)) {
+        complete_ndk_void_fn(done, "BoardController::CommitKeycode");
         return;
     }
     if (orig_Board_CommitKeycode) {
-        orig_Board_CommitKeycode(self, keycode, point, flag, time, extra);
+        orig_Board_CommitKeycode(self, keycode, point, flag, time, extra, done, engine_cb);
     }
 }
 
 void fake_Board_PushCommitKeycode(void *self, int keycode, const void *point, int flag,
                                  uint64_t time, const void *extra) {
-    if (is_english_ui() &&
+    if (is_english_ui() && !is_gesture_behavior(current_keyboard_behavior()) &&
         commit_ascii_keycode(keycode, "BoardController::PushCommitKeycode", false)) {
         return;
     }
@@ -1432,44 +1663,175 @@ void fake_Board_PushCommitKeycode(void *self, int keycode, const void *point, in
  * 不允许进入 InputModel::Impl::Input/typing 状态。
  */
 void fake_InputModel_CommitKeycode(void *self, int keycode, const void *point, int flag,
-                                  uint64_t time, const void *extra) {
-    if (is_english_ui() && commit_ascii_keycode(keycode, "InputModel::CommitKeycode")) {
+                                  uint64_t time, const void *extra, const void *done,
+                                  const void *engine_cb) {
+    if (is_english_ui() && !is_gesture_behavior(current_keyboard_behavior()) &&
+        commit_ascii_keycode(keycode, "InputModel::CommitKeycode")) {
+        complete_ndk_void_fn(done, "InputModel::CommitKeycode");
         return;
     }
     if (orig_InputModel_CommitKeycode) {
-        orig_InputModel_CommitKeycode(self, keycode, point, flag, time, extra);
+        orig_InputModel_CommitKeycode(self, keycode, point, flag, time, extra, done, engine_cb);
     }
 }
 
 void fake_InputModel_PushCommitKeycode(void *self, int keycode, const void *point, int flag,
-                                      uint64_t time, const void *extra, int push_flag) {
-    if (is_english_ui() && commit_ascii_keycode(keycode, "InputModel::PushCommitKeycode")) {
+                                      uint64_t time, const void *extra, int push_flag,
+                                      const void *done, const void *engine_cb, const void *after) {
+    if (is_english_ui() && !is_gesture_behavior(current_keyboard_behavior()) &&
+        commit_ascii_keycode(keycode, "InputModel::PushCommitKeycode")) {
+        complete_ndk_void_fn(done, "InputModel::PushCommitKeycode");
         return;
     }
     if (orig_InputModel_PushCommitKeycode) {
-        orig_InputModel_PushCommitKeycode(self, keycode, point, flag, time, extra, push_flag);
+        orig_InputModel_PushCommitKeycode(self, keycode, point, flag, time, extra, push_flag, done,
+                                          engine_cb, after);
     }
 }
 
+/**
+ * 1.5.8 在 MainEngineOperation+0x1b8 持有 InputPermit。普通字母直提后不跑整段
+ * Impl::Input，但要把这把许可还回去，否则下一次按键会停在等待上。
+ * +0x1b1 非 0 时原函数会抛异常，这种状态不碰。
+ */
+bool release_held_input_permit(void *op) {
+    if (op == nullptr) {
+        return true;
+    }
+    auto *base = reinterpret_cast<uint8_t *>(op);
+    if (base[0x1b1] != 0) {
+        return false;
+    }
+    if (*reinterpret_cast<void **>(base + 0x1b8) == nullptr) {
+        return true;
+    }
+    if (MainEngine_ReleaseInputPermit == nullptr) {
+        return false;
+    }
+    MainEngine_ReleaseInputPermit(op, base + 0x1b8);
+    static std::atomic<int> n{0};
+    log_rate("release input permit", ++n);
+    return true;
+}
+
 void fake_Impl_Input(void *self, int keycode, const void *point, int flag, uint64_t time,
-                     const void *extra, void *callback) {
-    if (is_english_ui() && commit_ascii_keycode(keycode, "InputModel::Impl::Input")) {
+                     const void *extra, const void *callback, void *op, const void *result_cb,
+                     int flag2, const void *cand, const void *keycode_ctx, const void *space) {
+    if (g_impl_input_depth > 0) {
+        static std::atomic<int> nested{0};
+        log_rate("Impl::Input nested skip", ++nested);
         return;
     }
-    if (orig_Impl_Input) {
-        orig_Impl_Input(self, keycode, point, flag, time, extra, callback);
+    if (!is_english_ui()) {
+        if (orig_Impl_Input) {
+            orig_Impl_Input(self, keycode, point, flag, time, extra, callback, op, result_cb,
+                            flag2, cand, keycode_ctx, space);
+        }
+        return;
+    }
+    int behavior = current_keyboard_behavior();
+    // 长按气泡/上滑必须走原函数：它负责提交选中的大写或符号，并收起气泡。
+    // 旁路 CommitString 会把字打上去，但气泡的收起步骤被跳过。
+    if (is_gesture_behavior(behavior)) {
+        static std::atomic<int> n{0};
+        int c = ++n;
+        if (c <= 40 || (c % 20) == 0) {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "Impl::Input gesture pass #%d behavior=%d key=0x%x", c,
+                     behavior, keycode);
+            log_both(buf);
+        }
+        if (orig_Impl_Input != nullptr) {
+            struct Depth {
+                Depth() { ++g_impl_input_depth; }
+                ~Depth() { --g_impl_input_depth; }
+            } depth;
+            arm_english_direct_pending();
+            orig_Impl_Input(self, keycode, point, flag, time, extra, callback, op, result_cb,
+                            flag2, cand, keycode_ctx, space);
+        }
+        return;
+    }
+    // 许可是 Impl::Input 自己创建的。直接返回会让下一次按键不再进来。
+    // 字母已经由抬键提交过时，只丢掉引擎回声；否则让原函数提交这一个字母。
+    if (orig_Impl_Input == nullptr) {
+        commit_ascii_keycode(keycode, "InputModel::Impl::Input");
+        return;
+    }
+    char expect = ascii_from_keycode(keycode);
+    int64_t now = monotonic_ms();
+    bool echo = expect != '\0' &&
+                g_last_direct_ascii.load() == static_cast<unsigned char>(expect) &&
+                now - g_last_direct_ascii_at_ms.load() <= 400;
+    struct Guard {
+        bool echo;
+        explicit Guard(bool echo) : echo(echo) {
+            ++g_impl_input_depth;
+            if (echo) {
+                ++g_suppress_engine_letter;
+            }
+        }
+        ~Guard() {
+            if (echo) {
+                --g_suppress_engine_letter;
+            }
+            --g_impl_input_depth;
+        }
+    } guard(echo);
+    arm_english_direct_pending();
+    orig_Impl_Input(self, keycode, point, flag, time, extra, callback, op, result_cb, flag2, cand,
+                    keycode_ctx, space);
+    static std::atomic<int> n{0};
+    int c = ++n;
+    if (c <= 40 || (c % 20) == 0) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "Impl::Input letter orig #%d key=0x%x echo=%d ms=%lld", c,
+                 keycode, echo ? 1 : 0, static_cast<long long>(monotonic_ms() - now));
+        log_both(buf);
+    }
+}
+
+void fake_UpdateEnglishDirect(void *self, const void *text, void *op, const void *done) {
+    if (orig_UpdateEnglishDirect != nullptr) {
+        orig_UpdateEnglishDirect(self, text, op, done);
+    }
+    finish_english_direct_pending("UpdateEnglishDirectInput");
+}
+
+void fake_EnglishDirect_OnCommit(void *self, const void *text, const void *box) {
+    if (should_apply_english_direct()) {
+        StdStrView value = parse_std_string(text);
+        int64_t now = monotonic_ms();
+        unsigned char last = static_cast<unsigned char>(g_last_direct_ascii.load());
+        if (value.len == 1 && value.data != nullptr && last != 0 &&
+            static_cast<unsigned char>(value.data[0]) == last &&
+            now - g_last_direct_ascii_at_ms.load() <= 800) {
+            static std::atomic<int> n{0};
+            log_rate("skip EnglishDirect OnCommit echo", ++n);
+            return;
+        }
+    }
+    if (orig_EnglishDirect_OnCommit != nullptr) {
+        orig_EnglishDirect_OnCommit(self, text, box);
     }
 }
 
 void fake_Impl_CommitString(void *self, const void *str, int a, int b, const void *s1,
-                            const void *s2, const void *s3, int c) {
+                            const void *s2, const void *s3, int c, void *op, void *op2,
+                            const void *done, int tail) {
     if (should_block_english_bulk_commit(str)) {
         mark_skip_associate();
-        clear_english_candidate_state("Impl::CommitString-block");
+        clear_english_candidate_state("Impl::CommitStringAsync-block");
+        // 整段提交仍由 BoardController::CommitString 拦住。这里不代跑 function<void(bool)>，
+        // 那个调用在联想异步里会把进程打死。
+        (void) done;
+        (void) op;
+        (void) op2;
+        (void) tail;
         return;
     }
     if (orig_Impl_CommitString) {
-        orig_Impl_CommitString(self, str, a, b, s1, s2, s3, c);
+        orig_Impl_CommitString(self, str, a, b, s1, s2, s3, c, op, op2, done, tail);
     }
 }
 
@@ -1737,25 +2099,29 @@ void fake_Space_OnButtonUp(void *self, uint64_t point) {
 }
 
 /** 英文候选条刷新入口：点候选无效是因为提交被拦，这里直接不刷新 UI。 */
-void fake_Cand_UpdateDisplay(void *self, int a, int b, int c) {
+void fake_Cand_UpdateDisplay(void *self, int a, int b, int c, void *op, const void *done,
+                             const void *reuse) {
     if (should_apply_english_direct()) {
         static std::atomic<int> n{0};
         log_rate("skip Cand UpdateDisplay", ++n);
+        complete_ndk_void_fn(done, "Cand UpdateDisplay");
         return;
     }
     if (orig_Cand_UpdateDisplay) {
-        orig_Cand_UpdateDisplay(self, a, b, c);
+        orig_Cand_UpdateDisplay(self, a, b, c, op, done, reuse);
     }
 }
 
-void fake_Cand_UpdateCandidate(void *self, int a, int b) {
+void fake_Cand_UpdateCandidate(void *self, int a, int b, void *op, const void *done,
+                               const void *presence) {
     if (should_apply_english_direct()) {
         static std::atomic<int> n{0};
         log_rate("skip Cand UpdateCandidate", ++n);
+        complete_ndk_void_fn(done, "Cand UpdateCandidate");
         return;
     }
     if (orig_Cand_UpdateCandidate) {
-        orig_Cand_UpdateCandidate(self, a, b);
+        orig_Cand_UpdateCandidate(self, a, b, op, done, presence);
     }
 }
 
@@ -1770,25 +2136,28 @@ void fake_Cand_OnAssociated(void *self, int status, int a, int b) {
     }
 }
 
-void fake_Cand_UpdateComposition(void *self, int a, int b) {
+void fake_Cand_UpdateComposition(void *self, int a, int b, void *op, int flag, void *op2,
+                                 const void *done, const void *presence) {
     if (should_apply_english_direct()) {
         static std::atomic<int> n{0};
         log_rate("skip Cand UpdateComposition", ++n);
+        complete_ndk_void_fn(done, "Cand UpdateComposition");
         return;
     }
     if (orig_Cand_UpdateComposition) {
-        orig_Cand_UpdateComposition(self, a, b);
+        orig_Cand_UpdateComposition(self, a, b, op, flag, op2, done, presence);
     }
 }
 
-void fake_CandidateRefresh_Notify(void *self, int event) {
+void fake_CandidateRefresh_Notify(void *self, int event, void *op, const void *done) {
     if (should_apply_english_direct()) {
         static std::atomic<int> n{0};
         log_rate("skip CandidateRefresh Notify", ++n);
+        complete_ndk_void_fn(done, "CandidateRefresh Notify");
         return;
     }
     if (orig_CandidateRefresh_Notify) {
-        orig_CandidateRefresh_Notify(self, event);
+        orig_CandidateRefresh_Notify(self, event, op, done);
     }
 }
 
@@ -1803,89 +2172,100 @@ void fake_CandidateRefresh_NotifyCommit(void *self) {
     }
 }
 
-void fake_CandidateContainer_Snapshot(void *self, const void *corrections,
-                                      const void *candidates, int a, int b, int c, int d, int e,
-                                      int f, int g) {
+void fake_CandidateContainer_Snapshot(void *self, const void *corrections, const void *candidates,
+                                      int a, int b, int c, int d, int e, int f, int g, void *op,
+                                      const void *done, const void *page, int tail) {
     if (should_apply_english_direct()) {
         static std::atomic<int> n{0};
         log_rate("block ENG Android candidate snapshot", ++n);
+        complete_ndk_void_fn(done, "Candidate snapshot");
         return;
     }
     if (orig_CandidateContainer_Snapshot) {
-        orig_CandidateContainer_Snapshot(self, corrections, candidates, a, b, c, d, e, f, g);
+        orig_CandidateContainer_Snapshot(self, corrections, candidates, a, b, c, d, e, f, g, op,
+                                         done, page, tail);
     }
 }
 
-void fake_CandidateComposition_Update(void *self, int a, int b) {
+void fake_CandidateComposition_Update(void *self, int a, int b, void *op, int flag, void *op2,
+                                      const void *done, const void *presence) {
     if (should_apply_english_direct()) {
         static std::atomic<int> n{0};
         log_rate("skip CandidateComposition UpdateComp", ++n);
+        complete_ndk_void_fn(done, "CandidateComposition UpdateComp");
         return;
     }
     if (orig_CandidateComposition_Update) {
-        orig_CandidateComposition_Update(self, a, b);
+        orig_CandidateComposition_Update(self, a, b, op, flag, op2, done, presence);
     }
 }
 
-void fake_AssociateOuter(void *self, int flag, const void *str, int flag2) {
+void fake_AssociateOuter(void *self, int flag, const void *str, int flag2, void *op, void *op2,
+                         const void *done) {
     if (should_bypass_english_associate()) {
         note_assoc_bypass("AssociateOuter");
+        complete_ndk_void_fn(done, "AssociateOuter");
         return;
     }
     if (orig_AssociateOuter) {
-        orig_AssociateOuter(self, flag, str, flag2);
+        orig_AssociateOuter(self, flag, str, flag2, op, op2, done);
     }
 }
 
-int fake_ImplAssociate1(void *a0, void *a1, void *a2, void *a3, void *a4, void *a5, void *a6,
-                        void *a7) {
-    if (should_bypass_english_associate()) {
-        note_assoc_bypass("ImplAssociate#1");
-        return 0;
+void fake_ImplAssociate1(void *self, const void *text, int index, int flag, const void *extra,
+                         int flag2, const void *extra2, int flag3, void *op, void *op2,
+                         const void *done) {
+    // function<void(bool)> 不能在外面代跑：长按收尾时代跑一次，主线程随后被系统杀掉。
+    // 外层 Associate 已经挡住英文联想，这里只负责把新符号接上并走原函数。
+    if (orig_ImplAssociate1) {
+        orig_ImplAssociate1(self, text, index, flag, extra, flag2, extra2, flag3, op, op2, done);
     }
-    return orig_ImplAssociate1 ? orig_ImplAssociate1(a0, a1, a2, a3, a4, a5, a6, a7) : 0;
 }
 
-int fake_ImplAssociate2(void *a0, void *a1, void *a2, void *a3, void *a4, void *a5, void *a6,
-                        void *a7) {
-    if (should_bypass_english_associate()) {
-        note_assoc_bypass("ImplAssociate#2");
-        return 0;
+void fake_ImplAssociate2(void *self, int index, int flag, const void *text, int flag2,
+                         const void *extra, int flag3, void *op, void *op2, const void *done) {
+    if (orig_ImplAssociate2) {
+        orig_ImplAssociate2(self, index, flag, text, flag2, extra, flag3, op, op2, done);
     }
-    return orig_ImplAssociate2 ? orig_ImplAssociate2(a0, a1, a2, a3, a4, a5, a6, a7) : 0;
 }
 
 void fake_AssociateSelectText(void *self, const void *selected, const void *nbest,
                               const void *context, int a, int b, const void *before,
-                              const void *after) {
+                              const void *after, void *op, const void *done) {
     if (should_bypass_english_associate()) {
         note_assoc_bypass("AssociateSelectText");
+        complete_ndk_void_fn(done, "AssociateSelectText");
         return;
     }
     if (orig_AssociateSelectText) {
-        orig_AssociateSelectText(self, selected, nbest, context, a, b, before, after);
+        orig_AssociateSelectText(self, selected, nbest, context, a, b, before, after, op, done);
     }
 }
 
 void fake_ImplAssociateSelectText(void *self, const void *selected, const void *nbest,
                                   const void *context, int a, int b, const void *before,
-                                  const void *after) {
+                                  const void *after, void *op, const void *done,
+                                  const void *pred) {
+    (void) pred;
     if (should_bypass_english_associate()) {
-        note_assoc_bypass("Impl::AssociateSelectText");
+        note_assoc_bypass("Impl::AssociateSelectTextAsync");
+        complete_ndk_void_fn(done, "AssociateSelectTextAsync");
         return;
     }
     if (orig_ImplAssociateSelectText) {
-        orig_ImplAssociateSelectText(self, selected, nbest, context, a, b, before, after);
+        orig_ImplAssociateSelectText(self, selected, nbest, context, a, b, before, after, op, done,
+                                     pred);
     }
 }
 
-void fake_OnAssociate(void *self, int a, int b, int c) {
+void fake_OnAssociate(void *self, int a, int b, int c, void *op, void *op2, const void *done) {
     if (should_bypass_english_associate()) {
         note_assoc_bypass("OnAssociate");
+        complete_ndk_void_fn(done, "OnAssociate");
         return;
     }
     if (orig_OnAssociate) {
-        orig_OnAssociate(self, a, b, c);
+        orig_OnAssociate(self, a, b, c, op, op2, done);
     }
 }
 
@@ -1896,16 +2276,6 @@ void fake_BoardAssociate(void *self) {
     }
     if (orig_BoardAssociate) {
         orig_BoardAssociate(self);
-    }
-}
-
-void fake_NotifyUpdateAssociations(void *self) {
-    if (should_bypass_english_associate()) {
-        note_assoc_bypass("NotifyUpdateAssociations");
-        return;
-    }
-    if (orig_NotifyUpdateAssociations) {
-        orig_NotifyUpdateAssociations(self);
     }
 }
 
@@ -2065,10 +2435,21 @@ void fake_Board_CommitString(void *self, const void *str) {
     if (orig_Board_CommitString) {
         orig_Board_CommitString(self, str);
     }
+    // 引擎放行的单字母也记一笔，避免随后的抬键尾链再提交一次。
+    if (is_english_ui()) {
+        StdStrView v = parse_std_string(str);
+        if (v.len == 1 && v.data != nullptr && is_ascii_alnum(v.data[0])) {
+            g_last_direct_ascii.store(static_cast<unsigned char>(v.data[0]));
+            int64_t now = monotonic_ms();
+            g_last_direct_ascii_at_ms.store(now);
+            g_lower_direct_at_ms = now;
+        }
+    }
 }
 
 /** 上滑符号主路径：内部会 GetCompOrg 拼「词态+符号」。英文只提交符号本身。 */
-void fake_Board_CommitAppendSymbol(void *self, const void *symbol, int flag) {
+void fake_Board_CommitAppendSymbol(void *self, const void *symbol, int flag,
+                                    const void *engine_cb) {
     if (should_apply_english_direct()) {
         static std::atomic<int> n{0};
         StdStrView v = parse_std_string(symbol);
@@ -2088,11 +2469,11 @@ void fake_Board_CommitAppendSymbol(void *self, const void *symbol, int flag) {
         return;
     }
     if (orig_Board_CommitAppendSymbol) {
-        orig_Board_CommitAppendSymbol(self, symbol, flag);
+        orig_Board_CommitAppendSymbol(self, symbol, flag, engine_cb);
     }
 }
 
-void fake_Board_CommitSymbol(void *self, const void *symbol, int flag) {
+void fake_Board_CommitSymbol(void *self, const void *symbol, int flag, const void *engine_cb) {
     if (should_apply_english_direct()) {
         static std::atomic<int> n{0};
         StdStrView v = parse_std_string(symbol);
@@ -2103,7 +2484,7 @@ void fake_Board_CommitSymbol(void *self, const void *symbol, int flag) {
         // 走原 CommitSymbol 一般不拼 comp；仍 mark_skip 防联想
         if (orig_Board_CommitSymbol) {
             g_allow_direct_commit.fetch_add(1);
-            orig_Board_CommitSymbol(self, symbol, flag);
+            orig_Board_CommitSymbol(self, symbol, flag, engine_cb);
             g_allow_direct_commit.fetch_sub(1);
         }
         mark_skip_associate();
@@ -2113,18 +2494,18 @@ void fake_Board_CommitSymbol(void *self, const void *symbol, int flag) {
         return;
     }
     if (orig_Board_CommitSymbol) {
-        orig_Board_CommitSymbol(self, symbol, flag);
+        orig_Board_CommitSymbol(self, symbol, flag, engine_cb);
     }
 }
 
 void fake_DoCommit(void *self, const void *str, int flag, const void *a, const void *b,
-                   const void *c) {
+                   const void *c, int64_t commit_id) {
     if (should_block_english_bulk_commit(str)) {
         mark_skip_associate();
         return;
     }
     if (orig_DoCommit) {
-        orig_DoCommit(self, str, flag, a, b, c);
+        orig_DoCommit(self, str, flag, a, b, c, commit_id);
     }
 }
 
@@ -2145,14 +2526,15 @@ void fake_CommitClipboardCand(void *self, const void *str) {
     g_allow_direct_commit.fetch_sub(1);
 }
 
-void fake_InputModel_SetInputMode(void *self, int mode, int a, int b) {
+void fake_InputModel_SetInputMode(void *self, int mode, int a, int b, void *op, const void *outcome,
+                                   void *op2, const void *done, const void *done2) {
     int before = current_input_mode();
     if (is_english_mode(before) && !is_english_mode(mode)) {
         clear_english_engine_state("SetInputMode-leave-eng-before");
         discard_preedit_once("SetInputMode-leave-eng-before");
     }
     if (orig_InputModel_SetInputMode) {
-        orig_InputModel_SetInputMode(self, mode, a, b);
+        orig_InputModel_SetInputMode(self, mode, a, b, op, outcome, op2, done, done2);
     }
     int after = current_input_mode();
     char buf[192];
@@ -2163,14 +2545,14 @@ void fake_InputModel_SetInputMode(void *self, int mode, int a, int b) {
     diag_note_mode_change("InputModel::SetInputMode", mode, is_english_mode(mode));
 }
 
-void fake_WindowBoard_SetBoardTypeMode(void *self, int mode, int flag) {
+void fake_WindowBoard_SetBoardTypeMode(void *self, int mode, int flag, void *op, const void *done) {
     int before = current_board_type();
     if (before == 2 && !is_english_mode(mode)) {
         clear_english_engine_state("SetBoardTypeMode-leave-eng-before");
         discard_preedit_once("SetBoardTypeMode-leave-eng-before");
     }
     if (orig_WindowBoard_SetBoardTypeMode) {
-        orig_WindowBoard_SetBoardTypeMode(self, mode, flag);
+        orig_WindowBoard_SetBoardTypeMode(self, mode, flag, op, done);
     }
     int after = current_board_type();
     char buf[192];
@@ -2280,7 +2662,7 @@ extern "C" int noensuggest_install_hooks(void) {
         return g_ready.load() ? 0 : -1;
     }
 
-    log_both("noensuggest_install_hooks begin (ELF dynsym v30 shadowhook-unique)");
+    log_both("noensuggest_install_hooks begin (ELF dynsym v31 shadowhook-unique)");
     g_hook_total_count = 0;
     g_hook_ok_count = 0;
     g_hook_fail_count = 0;
@@ -2374,9 +2756,15 @@ extern "C" int noensuggest_install_hooks(void) {
             reinterpret_cast<void **>(&orig_InputModel_PushCommitKeycode), true);
     do_hook("InputModel::Impl::Input", sym_Impl_Input, reinterpret_cast<void *>(fake_Impl_Input),
             reinterpret_cast<void **>(&orig_Impl_Input), true);
-    do_hook("InputModel::Impl::CommitString", sym_Impl_CommitString,
+    do_hook("InputModel::Impl::CommitStringAsync", sym_Impl_CommitString,
             reinterpret_cast<void *>(fake_Impl_CommitString),
-            reinterpret_cast<void **>(&orig_Impl_CommitString), true);
+            reinterpret_cast<void **>(&orig_Impl_CommitString), false);
+    do_hook("InputModel::Impl::UpdateEnglishDirectInput", sym_UpdateEnglishDirect,
+            reinterpret_cast<void *>(fake_UpdateEnglishDirect),
+            reinterpret_cast<void **>(&orig_UpdateEnglishDirect), false);
+    do_hook("EnglishDirectInput::OnCommit", sym_EnglishDirect_OnCommit,
+            reinterpret_cast<void *>(fake_EnglishDirect_OnCommit),
+            reinterpret_cast<void **>(&orig_EnglishDirect_OnCommit), false);
     do_hook("InputModel::OnUpdateEnglish26PreCommit", sym_OnUpdateEnglishPreCommit,
             reinterpret_cast<void *>(fake_OnUpdateEnglishPreCommit),
             reinterpret_cast<void **>(&orig_OnUpdateEnglishPreCommit), false);
@@ -2445,26 +2833,23 @@ extern "C" int noensuggest_install_hooks(void) {
     do_hook("InputModel::Associate", sym_AssociateOuter,
             reinterpret_cast<void *>(fake_AssociateOuter),
             reinterpret_cast<void **>(&orig_AssociateOuter), true);
-    do_hook("InputModel::Impl::Associate#1", sym_ImplAssociate1,
+    do_hook("InputModel::Impl::AssociateAsync#1", sym_ImplAssociate1,
             reinterpret_cast<void *>(fake_ImplAssociate1),
-            reinterpret_cast<void **>(&orig_ImplAssociate1), true);
-    do_hook("InputModel::Impl::Associate#2", sym_ImplAssociate2,
+            reinterpret_cast<void **>(&orig_ImplAssociate1), false);
+    do_hook("InputModel::Impl::AssociateAsync#2", sym_ImplAssociate2,
             reinterpret_cast<void *>(fake_ImplAssociate2),
-            reinterpret_cast<void **>(&orig_ImplAssociate2), true);
+            reinterpret_cast<void **>(&orig_ImplAssociate2), false);
     do_hook("InputModel::AssociateSelectText", sym_AssociateSelectText,
             reinterpret_cast<void *>(fake_AssociateSelectText),
             reinterpret_cast<void **>(&orig_AssociateSelectText), true);
-    do_hook("InputModel::Impl::AssociateSelectText", sym_ImplAssociateSelectText,
+    do_hook("InputModel::Impl::AssociateSelectTextAsync", sym_ImplAssociateSelectText,
             reinterpret_cast<void *>(fake_ImplAssociateSelectText),
-            reinterpret_cast<void **>(&orig_ImplAssociateSelectText), true);
+            reinterpret_cast<void **>(&orig_ImplAssociateSelectText), false);
     do_hook("InputModel::OnAssociate", sym_OnAssociate, reinterpret_cast<void *>(fake_OnAssociate),
             reinterpret_cast<void **>(&orig_OnAssociate), false);
     do_hook("BoardController::Associate", sym_BoardAssociate,
             reinterpret_cast<void *>(fake_BoardAssociate),
             reinterpret_cast<void **>(&orig_BoardAssociate), false);
-    do_hook("KeyboardCallbackImpl::NotifyUpdateAssociations", sym_NotifyUpdateAssociations,
-            reinterpret_cast<void *>(fake_NotifyUpdateAssociations),
-            reinterpret_cast<void **>(&orig_NotifyUpdateAssociations), false);
     do_hook("BoardController::FinishPreedit", sym_Board_FinishPreedit,
             reinterpret_cast<void *>(fake_Board_FinishPreedit),
             reinterpret_cast<void **>(&orig_Board_FinishPreedit), true);
@@ -2483,7 +2868,7 @@ extern "C" int noensuggest_install_hooks(void) {
     do_hook("BoardController::CommitSymbol", sym_Board_CommitSymbol,
             reinterpret_cast<void *>(fake_Board_CommitSymbol),
             reinterpret_cast<void **>(&orig_Board_CommitSymbol), false);
-    do_hook("KeyboardCallbackImpl::DoCommit", sym_DoCommit,
+    do_hook("KeyboardCallbackImpl::CommitToJava", sym_DoCommit,
             reinterpret_cast<void *>(fake_DoCommit), reinterpret_cast<void **>(&orig_DoCommit),
             true);
     do_hook("CandidateContainerCenter::CommitClipboardCand", sym_CommitClipboardCand,
@@ -2502,7 +2887,7 @@ extern "C" int noensuggest_install_hooks(void) {
             reinterpret_cast<void *>(fake_SwitchBoard_OnButtonUp),
             reinterpret_cast<void **>(&orig_SwitchBoard_OnButtonUp), false);
     // 函数短于 inline hook 所需的 16 字节，不安装代理；force_no_keep_composition 直接调用。
-    log_both("skip inline hook InputModel::SetKeepCompositionOnEnglishSwitch (12-byte setter)");
+    log_both("skip inline hook InputModel::SetKeepCompositionOnEnglishSwitch (8-byte thunk)");
 
     {
         char buf[160];
@@ -2625,6 +3010,13 @@ extern "C" int noensuggest_get_input_mode(void) {
         return -1;
     }
     return current_input_mode();
+}
+
+extern "C" int noensuggest_get_keyboard_behavior(void) {
+    if (!g_ready.load()) {
+        return -1;
+    }
+    return current_keyboard_behavior();
 }
 
 extern "C" int noensuggest_hook_ok_count(void) {
