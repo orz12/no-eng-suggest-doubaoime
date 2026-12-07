@@ -48,6 +48,22 @@
 0.9.55 的切点：英文普通抬键的 `RunCharKey` 直接返回 1；`CommitCharSymbol` 只提交
 气泡文本并完成 void 回调；`Impl::Input` 仍调用原函数。每个字母不再做 `FinishPreedit`。
 
+1.5.9（`versionCode` 100509018）没有改这条切点。先用新 `libkeyboard.so` 的
+dynsym 对模块里的 mangled name。对不上的必装钩子会让安装失败，`g_ready` 保持
+false，模块整体不算就绪。这一版只改了四个签名：
+
+- `Impl::Input`：回调第二个参数从 `function<void(...)>` 换成
+  `EngineExecutor::MainCall`。参数个数不变，只换符号名。
+- `CommitStringAsync`、整数在前的 `AssociateAsync`：末尾各多一个 `bool`，必须原样转发。
+- `BuildAndPushAndroidSnapshot`：末尾多一个按值传递的 `AssociateShowEventInfo`
+  （非平凡，实际是指针，析构函数会释放里面的字符串）。英文提前返回时不要析构，
+  调用方会析构。
+
+翻译框里 `EnglishDirectInput` 的第一个 int 不是 1。这时 `UpdateEnglishDirectInput`
+会先调 `OnCommit`，再跑完成回调。直输态才可以吞掉多字母的 `OnCommit`；
+标志不是 1 时必须把 `OnCommit` 交回原函数，并且不要 `InputModel::Clear`。
+否则回调对未初始化的 `shared_ptr` 做引用计数，SIGBUS 后输入法重启。
+
 ## 最终根因
 
 模块曾以 `SHADOWHOOK_MODE_SHARED` 安装所有 Native Hook，但代理函数：

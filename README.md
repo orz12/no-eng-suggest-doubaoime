@@ -6,7 +6,7 @@ LSPosed 模块。
 - 包名：`com.doubao.ime.noensuggest`
 - 推荐作用域：`com.bytedance.android.doubaoime`
 - 目标：英文输入下去除候选与联想（完整「单字母直上屏」）
-- 当前：`0.9.55-ime158`（`versionCode=94`），适配豆包输入法 1.5.8
+- 当前：`0.9.57-ime159`（`versionCode=96`），适配豆包输入法 1.5.9
 - 文件日志：`/sdcard/Download/DoubaoNoEnSuggest.log`
 - 日志默认关闭，可在模块应用的“日志”页启用
 

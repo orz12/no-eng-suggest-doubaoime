@@ -178,14 +178,14 @@ using FnCommitKeycodeEx = void (*)(void *, int, const void *, int, uint64_t, con
 using FnInputPushCommitKeycode = void (*)(void *, int, const void *, int, uint64_t, const void *,
                                           int, const void *, const void *, const void *);
 /**
- * 1.5.8：Impl::Input 在原 callback 后追加 MainEngineOperation*、结果回调、bool 和三个 shared_ptr。
- * 寄存器放不下的部分必须显式转发，否则中文按键会吃到垃圾栈参数。
+ * 1.5.9：callback 的第二个参数从 function 换成 EngineExecutor::MainCall，仍是一个 function 对象。
+ * 后面仍是 MainEngineOperation*、结果回调、bool 和三个 shared_ptr。少转发栈上的参数，中文按键会吃到垃圾。
  */
 using FnImplInput = void (*)(void *, int, const void *, int, uint64_t, const void *, const void *,
                              void *, const void *, int, const void *, const void *, const void *);
-/** 1.5.8：Impl::CommitString 改为 CommitStringAsync，末尾是两个引擎指针、function<void(bool)> 和 bool。 */
+/** 1.5.9：CommitStringAsync 末尾是两个引擎指针、function<void(bool)> 和两个 bool。 */
 using FnImplCommitString = void (*)(void *, const void *, int, int, const void *, const void *,
-                                    const void *, int, void *, void *, const void *, int);
+                                    const void *, int, void *, void *, const void *, int, int);
 /** 1.5.8：AssociateSelectText 末尾追加 MainEngineOperation* 与 function<void()>，两者在栈上。 */
 using FnAssociateSelectText = void (*)(void *, const void *, const void *, const void *, int, int,
                                        const void *, const void *, void *, const void *);
@@ -199,9 +199,9 @@ using FnImplAssociateSelectText = void (*)(void *, const void *, const void *, c
 /** 字符串在前的 AssociateAsync。栈上是两个引擎指针和 function<void(bool)>。 */
 using FnImplAssociateAsync1 = void (*)(void *, const void *, int, int, const void *, int,
                                        const void *, int, void *, void *, const void *);
-/** 整数在前的 AssociateAsync。第 8 个参数起是引擎指针，function<void(bool)> 在栈上。 */
+/** 1.5.9：整数在前的 AssociateAsync。引擎指针之后是 function<void(bool)>，末尾再多一个 bool。 */
 using FnImplAssociateAsync2 = void (*)(void *, int, int, const void *, int, const void *, int,
-                                       void *, void *, const void *);
+                                       void *, void *, const void *, int);
 using FnUpdateEnglishDirect = void (*)(void *, const void *, void *, const void *);
 using FnEnglishDirectOnCommit = void (*)(void *, const void *, const void *);
 /**
@@ -216,9 +216,13 @@ using FnRunCharKey = int (*)(void *, int, int, const void *, uint64_t, int, int,
 using FnCommitCharSymbol = void (*)(void *, const void *, const void *);
 /** 1.5.8：NotifyRefreshListener(int, MainEngineOperation*, function<void()>). */
 using FnNotifyInt = void (*)(void *, int, void *, const void *);
-/** 1.5.8：快照在原 7 个标志后追加 MainEngineOperation*、function、shared_ptr 和 bool。 */
+/**
+ * 1.5.9：快照末尾追加 AssociateShowEventInfo（按值，非平凡，实际传入指针）。
+ * Itanium 由调用方析构。英文提前返回时不要在这里析构。
+ */
 using FnCandidateSnapshot = void (*)(void *, const void *, const void *, int, int, int, int, int,
-                                     int, int, void *, const void *, const void *, int);
+                                     int, int, void *, const void *, const void *, int,
+                                     const void *);
 using FnJniDoUpClearAction = void (*)(void *, void *, int, unsigned char);
 using FnTranslateGetInstance = void *(*)();
 using FnTranslateGetActivation = bool (*)(void *);
@@ -404,6 +408,7 @@ bool is_translate_panel_active();
 bool should_apply_english_direct();
 bool should_swallow_english_preedit();
 bool is_password_box();
+bool english_direct_state_active(const void *direct);
 void discard_preedit_once(const char *reason);
 void mark_skip_associate();
 void force_candidate_idle(const char *reason);
@@ -778,16 +783,16 @@ bool resolve_symbols() {
             &idx,
             "_ZN8keyboard10InputModel4Impl5InputEiRKNSt6__ndk14pairIssEEbmRKNS2_"
             "12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEENS2_8functionIFNSF_IFvvEEESE_"
-            "RKNSF_IFvSH_EEEEEEPNS_19MainEngineOperationENSF_IFvN5shell15KeyHandleResultEEEEbNS2_"
-            "10shared_ptrINSQ_15CandidateCommitEEENSU_INS1_20KeycodeCommitContextEEENSU_INS1_"
-            "10SpaceInputEEE",
+            "RKNS_14EngineExecutor8MainCallEEEEPNS_19MainEngineOperationENSF_IFvN5shell15"
+            "KeyHandleResultEEEEbNS2_10shared_ptrINSQ_15CandidateCommitEEENSU_INS1_20"
+            "KeycodeCommitContextEEENSU_INS1_10SpaceInputEEE",
             false);
     // 1.5.8 同步 CommitString 已不导出，整段提交走 CommitStringAsync。
     sym_Impl_CommitString = dynsym_find(
             &idx,
             "_ZN8keyboard10InputModel4Impl17CommitStringAsyncERKNSt6__ndk112basic_stringIcNS2_"
             "11char_traitsIcEENS2_9allocatorIcEEEEbbSA_SA_SA_bPNS_19MainEngineOperationESC_"
-            "NS2_8functionIFvbEEEb",
+            "NS2_8functionIFvbEEEbb",
             false);
     sym_UpdateEnglishDirect = dynsym_find(
             &idx,
@@ -883,7 +888,7 @@ bool resolve_symbols() {
             "_ZN6center24CandidateContainerCenter27BuildAndPushAndroidSnapshotERKNSt6__ndk16vector"
             "INS0_14CorrectionItemENS1_9allocatorIS3_EEEERKNS2_IN5shell8CandDataENS4_ISA_EEEEbbibibb"
             "PN8keyboard19MainEngineOperationENS1_8functionIFvvEEENS1_10shared_ptrINSF_17"
-            "CandidatePageReadEEEb",
+            "CandidatePageReadEEEbNSF_22AssociateShowEventInfoE",
             false);
     sym_CandidateComposition_Update = dynsym_find(
             &idx,
@@ -911,7 +916,7 @@ bool resolve_symbols() {
             &idx,
             "_ZN8keyboard10InputModel4Impl14AssociateAsyncEibRKNSt6__ndk112basic_stringIcNS2_"
             "11char_traitsIcEENS2_9allocatorIcEEEEbSA_bPNS_19MainEngineOperationESC_NS2_"
-            "8functionIFvbEEE",
+            "8functionIFvbEEEb",
             false);
     sym_AssociateSelectText = dynsym_find(
             &idx,
@@ -1264,6 +1269,27 @@ void clear_english_engine_state(const char *reason) {
     }
     if (pending > 0) {
         g_english_direct_pending.store(0);
+    }
+    // 直输标志不是 1 时，后面的 UpdateEnglishDirect 完成回调还拿着引擎对象。
+    // 这里 Clear 会把翻译框的提交结果清成无效指针。
+    if (InputModel_GetInstance != nullptr) {
+        void *model = InputModel_GetInstance();
+        void *impl = model == nullptr
+                             ? nullptr
+                             : *reinterpret_cast<void **>(reinterpret_cast<char *>(model) + 8);
+        const void *direct =
+                impl == nullptr ? nullptr : reinterpret_cast<char *>(impl) + 0x38;
+        if (!english_direct_state_active(direct)) {
+            static std::atomic<int> skip{0};
+            int c = ++skip;
+            if (c <= 40 || (c % 10) == 0) {
+                char buf[144];
+                snprintf(buf, sizeof(buf), "skip clear ENG engine (direct flag off) #%d reason=%s",
+                         c, reason ? reason : "?");
+                log_both(buf);
+            }
+            return;
+        }
     }
     // 仅在 DelayRefreshResponse 调用栈内禁止 Clear：此时 Clear 会重入 TranslateText
     // 造成死锁。翻译面板其它时刻（退格/空格/手势收尾）必须允许清残留词态，
@@ -1845,8 +1871,18 @@ bool is_recent_direct(const char *data, size_t len) {
            memcmp(g_recent_direct.bytes, data, len) == 0;
 }
 
+/**
+ * UpdateEnglishDirectInput 把 Impl+0x38 当作 EnglishDirectInput，并读它的第一个 int。
+ * 值为 1 才是直输态，完成回调不依赖 OnCommit 的提交结果。
+ * 翻译框里这个值不是 1：吞掉 OnCommit 后，回调会对未初始化的 shared_ptr
+ * 做引用计数（实机读到 0x71，原子加的地址是 0x79）并 SIGBUS。
+ */
+bool english_direct_state_active(const void *direct) {
+    return direct != nullptr && *reinterpret_cast<const int *>(direct) == 1;
+}
+
 void fake_EnglishDirect_OnCommit(void *self, const void *text, const void *box) {
-    if (should_apply_english_direct()) {
+    if (should_apply_english_direct() && english_direct_state_active(self)) {
         StdStrView value = parse_std_string(text);
         int64_t now = monotonic_ms();
         unsigned char last = static_cast<unsigned char>(g_last_direct_ascii.load());
@@ -1952,7 +1988,7 @@ void fake_CommitCharSymbol(void *self, const void *symbol, const void *done) {
 
 void fake_Impl_CommitString(void *self, const void *str, int a, int b, const void *s1,
                             const void *s2, const void *s3, int c, void *op, void *op2,
-                            const void *done, int tail) {
+                            const void *done, int tail, int tail2) {
     if (should_block_english_bulk_commit(str)) {
         mark_skip_associate();
         clear_english_candidate_state("Impl::CommitStringAsync-block");
@@ -1963,7 +1999,7 @@ void fake_Impl_CommitString(void *self, const void *str, int a, int b, const voi
         return;
     }
     if (orig_Impl_CommitString) {
-        orig_Impl_CommitString(self, str, a, b, s1, s2, s3, c, op, op2, done, tail);
+        orig_Impl_CommitString(self, str, a, b, s1, s2, s3, c, op, op2, done, tail, tail2);
     }
 }
 
@@ -2306,7 +2342,8 @@ void fake_CandidateRefresh_NotifyCommit(void *self) {
 
 void fake_CandidateContainer_Snapshot(void *self, const void *corrections, const void *candidates,
                                       int a, int b, int c, int d, int e, int f, int g, void *op,
-                                      const void *done, const void *page, int tail) {
+                                      const void *done, const void *page, int tail,
+                                      const void *show_event) {
     if (should_apply_english_direct()) {
         static std::atomic<int> n{0};
         log_rate("block ENG Android candidate snapshot", ++n);
@@ -2315,7 +2352,7 @@ void fake_CandidateContainer_Snapshot(void *self, const void *corrections, const
     }
     if (orig_CandidateContainer_Snapshot) {
         orig_CandidateContainer_Snapshot(self, corrections, candidates, a, b, c, d, e, f, g, op,
-                                         done, page, tail);
+                                         done, page, tail, show_event);
     }
 }
 
@@ -2355,9 +2392,10 @@ void fake_ImplAssociate1(void *self, const void *text, int index, int flag, cons
 }
 
 void fake_ImplAssociate2(void *self, int index, int flag, const void *text, int flag2,
-                         const void *extra, int flag3, void *op, void *op2, const void *done) {
+                         const void *extra, int flag3, void *op, void *op2, const void *done,
+                         int tail) {
     if (orig_ImplAssociate2) {
-        orig_ImplAssociate2(self, index, flag, text, flag2, extra, flag3, op, op2, done);
+        orig_ImplAssociate2(self, index, flag, text, flag2, extra, flag3, op, op2, done, tail);
     }
 }
 

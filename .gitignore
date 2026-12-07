@@ -12,4 +12,3 @@ build
 /scripts
 /app/.cxx
 .tmp/
-build-fix/
