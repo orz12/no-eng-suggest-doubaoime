@@ -64,6 +64,20 @@ false，模块整体不算就绪。这一版只改了四个签名：
 标志不是 1 时必须把 `OnCommit` 交回原函数，并且不要 `InputModel::Clear`。
 否则回调对未初始化的 `shared_ptr` 做引用计数，SIGBUS 后输入法重启。
 
+1.5.9 的英文直提还有两处调用约定。漏掉任何一处，按键都会把输入法打崩：
+
+- `KeyboardCallbackImpl::CommitToJava` 的符号名没变，返回值已是 24 字节的
+  `keyboard::CommitOutcome`（`status`、`shared_ptr<string>` 的对象指针和控制块）。
+  ARM64 用 `x8` 传递返回缓冲区。钩子要按这个结构体返回：拦截时写入空串成功状态
+  `0x4000000000000000`，放行时把进入钩子时的 `x8` 原样交给原函数。声明成 `void`
+  会改掉 `x8`，调用方栈上的 `CommitOutcome` 保持未初始化。
+- `BoardController::CommitString` 在 `op == nullptr` 时，同步包装器把栈上
+  `CommitOutcome` 的地址交给外层 `InputModel::UpdateEnglishDirectInput`。
+  引擎队列忙时，这个完成回调被推迟，函数返回后栈帧已经销毁，稍后写入就是
+  SIGSEGV（实机栈地址比当时的 `sp` 低约 7KB）。直提或英文吞预编辑、且 `op`
+  为空时，在外层当场用 `complete_ndk_void_fn` 完成 `function<void()>`。
+  内层 `Impl::UpdateEnglishDirectInput` 仍调用原函数，保持输入模式和引擎同步。
+
 ## 最终根因
 
 模块曾以 `SHADOWHOOK_MODE_SHARED` 安装所有 Native Hook，但代理函数：
@@ -249,6 +263,10 @@ Native 救援 `te` 后，Java 把下一条 `s` 误判为已处理回调，随后
     `CommitStringAsync` 来收尾。
 15. 不得从外部调用 `function<void(bool)>`。`UpdateEnglishDirectInput` 的回调未结束时
     不得 `InputModel::Clear`。
+16. `KeyboardCallbackImpl::CommitToJava` 按 24 字节 `CommitOutcome` 返回，放行时保留
+    `x8`。拦截整词时写入空串成功状态，让调用方析构到空的 `shared_ptr`。
+17. 外层 `InputModel::UpdateEnglishDirectInput` 在直提或英文吞预编辑、且 `op` 为空时
+    当场完成 `function<void()>`。内层 `Impl::UpdateEnglishDirectInput` 继续调用原函数。
 
 ## 回归测试清单
 

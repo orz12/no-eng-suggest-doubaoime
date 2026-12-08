@@ -1449,13 +1449,18 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                         "7. 整词、符号与剪贴板上屏",
                         "拦截与残留英文词态一致的整词冲刷，避免候选确认把隐藏词态一次性上屏。"
                                 + "上滑和长按气泡只提交气泡上的字符，不再把已上屏的词送进 CommitStringAsync。"
-                                + "1.5.8 的引擎整词提交是 CommitStringAsync，写到 Java 的出口是 CommitToJava。"
+                                + "1.5.9 写到 Java 的 CommitToJava 返回 24 字节 CommitOutcome，"
+                                + "拦截时回写空串成功状态，放行时保留原来的返回缓冲区。"
+                                + "直提进入 InputModel::UpdateEnglishDirectInput 且没有引擎操作时，"
+                                + "当场完成回调，避免队列稍后写回已经结束的栈帧。"
+                                + "内层 Impl::UpdateEnglishDirectInput 仍走原函数。"
                                 + "工具栏剪贴板实测直接走 Java KeyboardJni.DoCommit，"
                                 + "因此 Java 侧在无残留词态时放行整段粘贴（不依赖文本是否含标点）。"
                                 + "若走 CandidateContainerCenter::CommitClipboardCand，则打开授权提交窗口。"
                                 + "符号仍按受控方式单次提交，并在提交后清理残留词态。",
                         true, false,
                         "InputModel::CommitCharSymbol", "InputModel::Impl::CommitStringAsync",
+                        "InputModel::UpdateEnglishDirectInput",
                         "BoardController::CommitString",
                         "BoardController::CommitAppendSymbol", "BoardController::CommitSymbol",
                         "KeyboardCallbackImpl::CommitToJava",

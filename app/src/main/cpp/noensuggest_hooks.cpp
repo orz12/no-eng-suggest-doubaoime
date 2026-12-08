@@ -140,9 +140,22 @@ using FnAssociateOuter = void (*)(void *, int, const void *, int, void *, void *
 /** 1.5.8：OnAssociate(bool, bool, bool, MainEngineOperation*, MainEngineOperation*, function<void()>). */
 using FnOnAssociate = void (*)(void *, int, int, int, void *, void *, const void *);
 using FnBoardAssociate = void (*)(void *);
-/** 1.5.8：DoCommit/CommitToJava 末尾多一个 long。DoCommit 本体只剩 4 字节跳转。 */
-using FnDoCommit = void (*)(void *, const void *, int, const void *, const void *, const void *,
-                            int64_t);
+/**
+ * 1.5.9：CommitToJava 返回 24 字节非平凡结构体 keyboard::CommitOutcome
+ *（+0x00 status, +0x08 shared_ptr<string>::ptr, +0x10 ctrl_block），
+ * AAPCS64 / Itanium C++ ABI 通过 x8（sret）传递返回缓冲区地址。
+ * 若声明为 void，代理函数会破坏 x8，导致调用方栈上 CommitOutcome 未初始化而崩溃。
+ */
+struct CommitOutcomeAbi {
+    uint64_t status;
+    uint64_t ptr;
+    uint64_t ctrl;
+    ~CommitOutcomeAbi();
+};
+CommitOutcomeAbi::~CommitOutcomeAbi() {}
+
+using FnDoCommit = CommitOutcomeAbi (*)(void *, const void *, int, const void *, const void *,
+                                        const void *, int64_t);
 using FnCommitClipboardCand = void (*)(void *, const void *);
 using FnInputBoxGetInstance = void *(*)();
 using FnInputBoxSetPassword = void (*)(void *, int);
@@ -259,6 +272,7 @@ void *sym_InputModel_CommitKeycode = nullptr;
 void *sym_InputModel_PushCommitKeycode = nullptr;
 void *sym_Impl_Input = nullptr;
 void *sym_Impl_CommitString = nullptr;
+void *sym_OuterUpdateEnglishDirect = nullptr;
 void *sym_UpdateEnglishDirect = nullptr;
 void *sym_EnglishDirect_OnCommit = nullptr;
 void *sym_RunCharKey = nullptr;
@@ -322,6 +336,7 @@ FnCommitKeycodeEx orig_InputModel_CommitKeycode = nullptr;
 FnInputPushCommitKeycode orig_InputModel_PushCommitKeycode = nullptr;
 FnImplInput orig_Impl_Input = nullptr;
 FnImplCommitString orig_Impl_CommitString = nullptr;
+FnUpdateEnglishDirect orig_OuterUpdateEnglishDirect = nullptr;
 FnUpdateEnglishDirect orig_UpdateEnglishDirect = nullptr;
 FnEnglishDirectOnCommit orig_EnglishDirect_OnCommit = nullptr;
 FnRunCharKey orig_RunCharKey = nullptr;
@@ -793,6 +808,12 @@ bool resolve_symbols() {
             "_ZN8keyboard10InputModel4Impl17CommitStringAsyncERKNSt6__ndk112basic_stringIcNS2_"
             "11char_traitsIcEENS2_9allocatorIcEEEEbbSA_SA_SA_bPNS_19MainEngineOperationESC_"
             "NS2_8functionIFvbEEEbb",
+            false);
+    sym_OuterUpdateEnglishDirect = dynsym_find(
+            &idx,
+            "_ZN8keyboard10InputModel24UpdateEnglishDirectInputERKNSt6__ndk112basic_string"
+            "IcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPNS_19MainEngineOperationENS1_8function"
+            "IFvvEEE",
             false);
     sym_UpdateEnglishDirect = dynsym_find(
             &idx,
@@ -1839,6 +1860,29 @@ void fake_Impl_Input(void *self, int keycode, const void *point, int flag, uint6
     }
 }
 
+/**
+ * 1.5.9：BoardController::CommitString -> InputBoxScreenModel::CommitString(op=nullptr)
+ * 在栈上分配 CommitOutcome ret 并捕获栈指针 [&ret] 传入 CommitStringAsync，收尾时以
+ * op == nullptr 调用外层 InputModel::UpdateEnglishDirectInput。
+ * 当 EngineStartup 队列非空闲时，RunModelOperation 会将持有 [&ret] 的 done 延迟入队并立即返回，
+ * 随后 DrainPending 回调 done 向已销毁栈帧写入 CommitOutcome 必 SIGSEGV。
+ * 直提或英文吞预编辑路径下 op == nullptr 时当场同步完成 done，不进入异步队列。
+ */
+void fake_OuterUpdateEnglishDirect(void *self, const void *text, void *op, const void *done) {
+    if (op == nullptr &&
+        (g_allow_direct_commit.load() > 0 ||
+         (should_swallow_english_preedit() && !is_password_box()))) {
+        static std::atomic<int> n{0};
+        log_rate("sync complete InputModel::UpdateEnglishDirectInput(op=null)", ++n);
+        complete_ndk_void_fn(done, "InputModel::UpdateEnglishDirectInput-sync");
+        finish_english_direct_pending("InputModel::UpdateEnglishDirectInput-sync");
+        return;
+    }
+    if (orig_OuterUpdateEnglishDirect != nullptr) {
+        orig_OuterUpdateEnglishDirect(self, text, op, done);
+    }
+}
+
 void fake_UpdateEnglishDirect(void *self, const void *text, void *op, const void *done) {
     if (orig_UpdateEnglishDirect != nullptr) {
         orig_UpdateEnglishDirect(self, text, op, done);
@@ -1876,6 +1920,7 @@ bool is_recent_direct(const char *data, size_t len) {
  * 值为 1 才是直输态，完成回调不依赖 OnCommit 的提交结果。
  * 翻译框里这个值不是 1：吞掉 OnCommit 后，回调会对未初始化的 shared_ptr
  * 做引用计数（实机读到 0x71，原子加的地址是 0x79）并 SIGBUS。
+ * 普通英文上这个值也可以不是 1。不要改它，也不要跳过 UpdateEnglishDirectInput。
  */
 bool english_direct_state_active(const void *direct) {
     return direct != nullptr && *reinterpret_cast<const int *>(direct) == 1;
@@ -2668,15 +2713,16 @@ void fake_Board_CommitSymbol(void *self, const void *symbol, int flag, const voi
     }
 }
 
-void fake_DoCommit(void *self, const void *str, int flag, const void *a, const void *b,
-                   const void *c, int64_t commit_id) {
+CommitOutcomeAbi fake_DoCommit(void *self, const void *str, int flag, const void *a,
+                               const void *b, const void *c, int64_t commit_id) {
     if (should_block_english_bulk_commit(str)) {
         mark_skip_associate();
-        return;
+        return CommitOutcomeAbi{0x4000000000000000ULL, 0, 0};
     }
     if (orig_DoCommit) {
-        orig_DoCommit(self, str, flag, a, b, c, commit_id);
+        return orig_DoCommit(self, str, flag, a, b, c, commit_id);
     }
+    return CommitOutcomeAbi{0x4000000000000000ULL, 0, 0};
 }
 
 /**
@@ -2929,6 +2975,9 @@ extern "C" int noensuggest_install_hooks(void) {
     do_hook("InputModel::Impl::CommitStringAsync", sym_Impl_CommitString,
             reinterpret_cast<void *>(fake_Impl_CommitString),
             reinterpret_cast<void **>(&orig_Impl_CommitString), false);
+    do_hook("InputModel::UpdateEnglishDirectInput", sym_OuterUpdateEnglishDirect,
+            reinterpret_cast<void *>(fake_OuterUpdateEnglishDirect),
+            reinterpret_cast<void **>(&orig_OuterUpdateEnglishDirect), true);
     do_hook("InputModel::Impl::UpdateEnglishDirectInput", sym_UpdateEnglishDirect,
             reinterpret_cast<void *>(fake_UpdateEnglishDirect),
             reinterpret_cast<void **>(&orig_UpdateEnglishDirect), false);

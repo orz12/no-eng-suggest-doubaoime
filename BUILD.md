@@ -246,7 +246,7 @@ doubaoime-lsposed/
 
 ## 当前成功基线
 
-- 模块版本名：`0.9.16-password-dedup`（`versionCode=55`）
+- 模块版本名：`0.9.61-ime159`（`versionCode=100`）
 - `compileSdk=36`，`targetSdk=35`，仅构建 `arm64-v8a`
 - Debug 与带外部签名的 Release 均由同一脚本支持
 - Release 安装前执行 `apksigner verify --verbose --print-certs`
