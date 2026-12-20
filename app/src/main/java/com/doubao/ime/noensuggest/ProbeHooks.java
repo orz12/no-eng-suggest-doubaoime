@@ -295,15 +295,18 @@ final class ProbeHooks {
                     return chain.proceed();
                 });
 
+        // 1.5.11：UpdateCompStr 末尾追加三个 bool，返回值仍是组合串。
         hookStatic(module, jni, "UpdateCompStr",
-                new Class<?>[]{String.class, String.class}, chain -> {
+                new Class<?>[]{String.class, String.class, boolean.class, boolean.class,
+                        boolean.class},
+                chain -> {
                     if (isEnglishUi(jni)) {
                         return "";
                     }
                     return chain.proceed();
                 });
 
-        hookStatic(module, jni, "NotifyUpdateAssociations", new Class<?>[]{}, chain -> {
+        hookAllNamed(module, jni, "NotifyUpdateAssociations", chain -> {
             if (isEnglishUi(jni)) {
                 return null;
             }
@@ -395,7 +398,8 @@ final class ProbeHooks {
             NativeBridge.markInputReadyQuiet(false);
             return chain.proceed();
         });
-        hookInstance(module, jni, "finishInputView", new Class<?>[]{}, chain -> {
+        // 1.5.11：finishInputView 改为带三个回调参数的 native 方法。
+        hookAllNamed(module, jni, "finishInputView", chain -> {
             NativeBridge.markInputReadyQuiet(false);
             return chain.proceed();
         });
@@ -413,16 +417,17 @@ final class ProbeHooks {
             return r;
         });
 
-        hookInstance(module, jni, "getAssociations", new Class<?>[]{}, chain -> {
+        hookAllNamed(module, jni, "getAssociations", chain -> {
             if (isEnglishUi(jni)) {
                 return new String[0];
             }
             return chain.proceed();
         });
 
+        // 1.5.11：doAssociations(String) 改为 void，英文下直接吞掉，不再回空数组。
         hookInstance(module, jni, "doAssociations", new Class<?>[]{String.class}, chain -> {
             if (isEnglishUi(jni)) {
-                return new String[0];
+                return null;
             }
             return chain.proceed();
         });
@@ -434,46 +439,54 @@ final class ProbeHooks {
             return chain.proceed();
         });
 
-        hookInstance(module, jni, "commitString",
-                new Class<?>[]{String.class, boolean.class, String.class}, chain -> {
-                    String text = stringArg(chain, 0);
-                    boolean allow = NativeBridge.isAllowDirectCommitQuiet();
-                    if (isEnglishUi(jni) && !NativeBridge.isTranslateActiveQuiet()
-                                && shouldBlockEngBulkCommit(text, allow)) {
-                        FileLogger.i(module, "commitString ENG block bulk len="
-                                + text.length()
-                                + " last=" + preview(sLastEngPreedit)
-                                + " text=" + preview(text));
-                        return null;
-                    }
-                    if (isEnglishUi(jni) && text != null && text.length() > 1
-                            && (allow || isBulkAlnum(text))) {
-                        FileLogger.i(module, "commitString ENG allow len="
-                                + text.length() + " allowFlag=" + allow
-                                + " text=" + preview(text));
-                    }
-                    return chain.proceed();
-                });
-
         try {
-            Method siv = jni.getDeclaredMethod("startInputView",
-                    Class.forName("android.view.inputmethod.EditorInfo", false, classLoader),
-                    boolean.class);
-            module.hook(siv).intercept(chain -> {
-                Boolean realPwd = checkRealPassword(jni, classLoader, chain.getArg(0));
-                FileLogger.i(module, "startInputView realPassword=" + realPwd
-                        + " eng=" + isEnglishKeyboard(jni)
-                        + " board=" + NativeBridge.getBoardTypeQuiet());
-                Object r = chain.proceed();
-                NativeBridge.markInputReadyQuiet(true);
-                TargetControlBridge.install();
-                TargetControlBridge.reportStatus();
-                return r;
-            });
-            FileLogger.i(module, "hooked KeyboardJni.startInputView");
+            Class<?> startupCallback = Class.forName(
+                    "com.bytedance.android.doubaoime.KeyboardJni$StartupCallback",
+                    false, classLoader);
+            hookInstance(module, jni, "commitString",
+                    new Class<?>[]{String.class, boolean.class, String.class, startupCallback},
+                    chain -> {
+                        String text = stringArg(chain, 0);
+                        boolean allow = NativeBridge.isAllowDirectCommitQuiet();
+                        if (isEnglishUi(jni) && !NativeBridge.isTranslateActiveQuiet()
+                                && shouldBlockEngBulkCommit(text, allow)) {
+                            FileLogger.i(module, "commitString ENG block bulk len="
+                                    + text.length()
+                                    + " last=" + preview(sLastEngPreedit)
+                                    + " text=" + preview(text));
+                            return null;
+                        }
+                        if (isEnglishUi(jni) && text != null && text.length() > 1
+                                && (allow || isBulkAlnum(text))) {
+                            FileLogger.i(module, "commitString ENG allow len="
+                                    + text.length() + " allowFlag=" + allow
+                                    + " text=" + preview(text));
+                        }
+                        return chain.proceed();
+                    });
         } catch (Throwable t) {
-            FileLogger.e(module, "hook startInputView failed", t);
+            FileLogger.e(module, "hook commitString failed", t);
         }
+
+        // 1.5.11：startInputView 有多个 EditorInfo 重载，另有 StartInputViewParams native 入口。
+        hookAllNamed(module, jni, "startInputView", chain -> {
+            Object arg0 = chain.getArg(0);
+            Boolean realPwd;
+            if (arg0 != null && "android.view.inputmethod.EditorInfo".equals(
+                    arg0.getClass().getName())) {
+                realPwd = checkRealPassword(jni, classLoader, arg0);
+            } else {
+                realPwd = checkRealPasswordFromService(jni, classLoader);
+            }
+            FileLogger.i(module, "startInputView realPassword=" + realPwd
+                    + " eng=" + isEnglishKeyboard(jni)
+                    + " board=" + NativeBridge.getBoardTypeQuiet());
+            Object r = chain.proceed();
+            NativeBridge.markInputReadyQuiet(true);
+            TargetControlBridge.install();
+            TargetControlBridge.reportStatus();
+            return r;
+        });
 
         FileLogger.i(module, "KeyboardJni hooks installed (no password bypass)");
         tryInstallNative(module);

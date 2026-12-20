@@ -1487,8 +1487,9 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                 new HookSection(
                         "10. 英文联想",
                         "停止英文联想的请求、选择和通知，避免联想结果继续出现。"
-                                + "1.5.8 的 Impl 入口是 AssociateAsync 与 AssociateSelectTextAsync。"
-                                + "NotifyUpdateAssociations 在这一版已删除，界面刷新由候选快照和 OnAssociate 覆盖。",
+                                + "1.5.11 的 AssociateSelectText 与 AssociateSelectTextAsync 在 after 后多一段字符串，"
+                                + "栈参数顺序是这段字符串、引擎指针和完成回调。"
+                                + "NotifyUpdateAssociations 与 getAssociations 已删除，界面刷新由候选快照和 OnAssociate 覆盖。",
                         false, false,
                         "InputModel::Associate", "InputModel::Impl::AssociateAsync#1",
                         "InputModel::Impl::AssociateAsync#2", "InputModel::AssociateSelectText",
@@ -1529,7 +1530,8 @@ public class MainActivity extends Activity implements ModuleApplication.StateLis
                 ),
                 new HookSection(
                         "15. 输入视图生命周期",
-                        "在 startInputView / finishInputView 的时机控制清理动作，避免在输入视图尚未就绪时做不安全的清理。",
+                        "在 startInputView / finishInputView 的时机控制清理动作，避免在输入视图尚未就绪时做不安全的清理。"
+                                + "1.5.11 的 startInputView 有多个重载，按方法名全部挂钩。",
                         true, false
                 ),
         };

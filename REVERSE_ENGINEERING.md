@@ -78,6 +78,11 @@ false，模块整体不算就绪。这一版只改了四个签名：
   为空时，在外层当场用 `complete_ndk_void_fn` 完成 `function<void()>`。
   内层 `Impl::UpdateEnglishDirectInput` 仍调用原函数，保持输入模式和引擎同步。
 
+1.5.11（`versionCode` 100511006）没有改英文直提切点。对不上的是联想选词和若干 Java 出口：
+
+- `InputModel::AssociateSelectText` 与 `Impl::AssociateSelectTextAsync` 在 `after` 后再追加一段 `string const&`。前 8 个参数仍在寄存器，新增字符串是第一个栈参数，后面才是 `MainEngineOperation*` 和完成回调。旧 mangled name 对不上时，外层必装钩子失败，`g_ready` 为 false；Native 按键路径本身不看这个标志，所以常规直输仍可能看起来正常。
+- Java `startInputView` 不再是 `(EditorInfo, boolean)`，要按方法名挂全部重载。`finishInputView` 改为三回调参数。`commitString` 末尾多 `StartupCallback`。`UpdateCompStr` 末尾多三个 `bool`。`doAssociations(String)` 改为 `void`。`NotifyUpdateAssociations` 与 `getAssociations` 已删除。
+
 ## 最终根因
 
 模块曾以 `SHADOWHOOK_MODE_SHARED` 安装所有 Native Hook，但代理函数：

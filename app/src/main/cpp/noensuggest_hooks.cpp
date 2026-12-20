@@ -199,16 +199,20 @@ using FnImplInput = void (*)(void *, int, const void *, int, uint64_t, const voi
 /** 1.5.9：CommitStringAsync 末尾是两个引擎指针、function<void(bool)> 和两个 bool。 */
 using FnImplCommitString = void (*)(void *, const void *, int, int, const void *, const void *,
                                     const void *, int, void *, void *, const void *, int, int);
-/** 1.5.8：AssociateSelectText 末尾追加 MainEngineOperation* 与 function<void()>，两者在栈上。 */
-using FnAssociateSelectText = void (*)(void *, const void *, const void *, const void *, int, int,
-                                       const void *, const void *, void *, const void *);
 /**
- * Impl::AssociateSelectTextAsync：前 8 个参数在寄存器，栈上是引擎指针、
- * function<void()> 和 function<bool()>。
+ * 1.5.11：AssociateSelectText 在 after 后再加一个 string const&。
+ * 前 8 个参数在寄存器，栈上依次是这段字符串、MainEngineOperation*、function<void()>。
+ */
+using FnAssociateSelectText = void (*)(void *, const void *, const void *, const void *, int, int,
+                                       const void *, const void *, const void *, void *,
+                                       const void *);
+/**
+ * 1.5.11：Impl::AssociateSelectTextAsync 同样在 after 后追加 string const&。
+ * 栈上依次是这段字符串、引擎指针、function<void()> 和 function<bool()>。
  */
 using FnImplAssociateSelectText = void (*)(void *, const void *, const void *, const void *, int,
-                                           int, const void *, const void *, void *, const void *,
-                                           const void *);
+                                           int, const void *, const void *, const void *, void *,
+                                           const void *, const void *);
 /** 字符串在前的 AssociateAsync。栈上是两个引擎指针和 function<void(bool)>。 */
 using FnImplAssociateAsync1 = void (*)(void *, const void *, int, int, const void *, int,
                                        const void *, int, void *, void *, const void *);
@@ -939,17 +943,18 @@ bool resolve_symbols() {
             "11char_traitsIcEENS2_9allocatorIcEEEEbSA_bPNS_19MainEngineOperationESC_NS2_"
             "8functionIFvbEEEb",
             false);
+    // 1.5.11：after 后再追加一段 string const&，mangled name 多一个 S9_/SA_。
     sym_AssociateSelectText = dynsym_find(
             &idx,
             "_ZN8keyboard10InputModel19AssociateSelectTextERKNSt6__ndk112basic_stringIcNS1_"
-            "11char_traitsIcEENS1_9allocatorIcEEEERKNS1_6vectorIS7_NS5_IS7_EEEES9_bbS9_S9_PNS_"
+            "11char_traitsIcEENS1_9allocatorIcEEEERKNS1_6vectorIS7_NS5_IS7_EEEES9_bbS9_S9_S9_PNS_"
             "19MainEngineOperationENS1_8functionIFvvEEE",
             false);
     // 1.5.8 同步 AssociateSelectText 改为 Async，外层钩子盖不住直接调用。
     sym_ImplAssociateSelectText = dynsym_find(
             &idx,
             "_ZN8keyboard10InputModel4Impl24AssociateSelectTextAsyncERKNSt6__ndk112basic_string"
-            "IcNS2_11char_traitsIcEENS2_9allocatorIcEEEERKNS2_6vectorIS8_NS6_IS8_EEEESA_bbSA_SA_"
+            "IcNS2_11char_traitsIcEENS2_9allocatorIcEEEERKNS2_6vectorIS8_NS6_IS8_EEEESA_bbSA_SA_SA_"
             "PNS_19MainEngineOperationENS2_8functionIFvvEEENSI_IFbvEEE",
             false);
     sym_OnAssociate = dynsym_find(
@@ -2446,20 +2451,21 @@ void fake_ImplAssociate2(void *self, int index, int flag, const void *text, int 
 
 void fake_AssociateSelectText(void *self, const void *selected, const void *nbest,
                               const void *context, int a, int b, const void *before,
-                              const void *after, void *op, const void *done) {
+                              const void *after, const void *extra, void *op, const void *done) {
     if (should_bypass_english_associate()) {
         note_assoc_bypass("AssociateSelectText");
         complete_ndk_void_fn(done, "AssociateSelectText");
         return;
     }
     if (orig_AssociateSelectText) {
-        orig_AssociateSelectText(self, selected, nbest, context, a, b, before, after, op, done);
+        orig_AssociateSelectText(self, selected, nbest, context, a, b, before, after, extra, op,
+                                 done);
     }
 }
 
 void fake_ImplAssociateSelectText(void *self, const void *selected, const void *nbest,
                                   const void *context, int a, int b, const void *before,
-                                  const void *after, void *op, const void *done,
+                                  const void *after, const void *extra, void *op, const void *done,
                                   const void *pred) {
     (void) pred;
     if (should_bypass_english_associate()) {
@@ -2468,8 +2474,8 @@ void fake_ImplAssociateSelectText(void *self, const void *selected, const void *
         return;
     }
     if (orig_ImplAssociateSelectText) {
-        orig_ImplAssociateSelectText(self, selected, nbest, context, a, b, before, after, op, done,
-                                     pred);
+        orig_ImplAssociateSelectText(self, selected, nbest, context, a, b, before, after, extra, op,
+                                     done, pred);
     }
 }
 
@@ -2878,7 +2884,7 @@ extern "C" int noensuggest_install_hooks(void) {
         return g_ready.load() ? 0 : -1;
     }
 
-    log_both("noensuggest_install_hooks begin (ELF dynsym v31 shadowhook-unique)");
+    log_both("noensuggest_install_hooks begin (ELF dynsym v32 shadowhook-unique)");
     g_hook_total_count = 0;
     g_hook_ok_count = 0;
     g_hook_fail_count = 0;

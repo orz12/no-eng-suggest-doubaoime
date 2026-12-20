@@ -55,8 +55,8 @@ android {
         applicationId = "com.doubao.ime.noensuggest"
         minSdk = 26
         targetSdk = 35
-        versionCode = 100
-        versionName = "0.9.61-ime159"
+        versionCode = 101
+        versionName = "0.9.62-ime1511"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
